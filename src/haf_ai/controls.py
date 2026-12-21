@@ -1,20 +1,35 @@
 """Load controls for the embedding-backed search (plan Appendix B, "Embedding load controls").
 
 HiveSense's search embeds the query on a CPU-bound model shared with live human search, so
-HAF AI caches results, limits how many searches are in flight and stops calling when the
-search path is failing or slow.
+HAF AI caches results, limits how many searches are in flight (in all and per client) and
+backs off when the search path is failing or slow, without letting one client pause search
+for everyone.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any
 
 from .errors import ErrorCode, HafAiError
+
+log = logging.getLogger("haf_ai.controls")
+
+# The client a tool call comes from: in HTTP mode the rate limiter's bucket (an IPv4 address,
+# an IPv6 /64, or the shared bucket of trusted-proxy requests without a valid X-Real-IP), set
+# per request by web.RateLimitMiddleware; in stdio mode the one local user.
+CLIENT: ContextVar[str] = ContextVar("haf_ai_client", default="local")
+
+# Clients the breaker keeps state for at once; the oldest go first (as the rate limiter's).
+MAX_CLIENTS = 50_000
+# Seconds before a probe that found no free slot (or was cancelled) is tried again.
+PROBE_RETRY_S = 5.0
 
 
 class TTLCache:
@@ -47,72 +62,126 @@ class TTLCache:
         return len(self._data)
 
 
-class CircuitBreaker:
-    """Stops unfiltered searches while the search path is failing or slow.
+def _busy(message: str, retry_s: float) -> HafAiError:
+    return HafAiError(ErrorCode.BUSY, message, retry_after_s=max(1, int(retry_s + 0.999)))
 
-    It opens after `trip_after` consecutive failures, a call that took longer than `slow_s`
-    counting as one, and half-opens after `reset_s`: one trial call goes through, and its
-    outcome closes or reopens it.
+
+class CircuitBreaker:
+    """Backs off from a failing or slow search path, per client first and for everyone only
+    when several clients see it.
+
+    A search counts as bad when the upstream failed (unreachable, 5xx, timeout) or answered
+    after more than `slow_s`; its outcome is charged to the client that started it.
+    - A client with `client_trip_after` bad searches in a row (within `window_s`) is paused
+      alone for `client_pause_s`.
+    - The breaker opens for everyone when `trip_clients` (2 or more) distinct clients had a bad
+      search within `window_s` with no good one since. A single client, the one local stdio user,
+      or the shared bucket of headerless proxy requests cannot open it on its own.
+    - Once open, only HAF AI's own probe search (SearchRunner) closes it. A probe is due `wait`
+      seconds after opening, and starts with the next search call. A bad probe doubles the wait,
+      up to `max_reset_s`. Users' searches are refused while it is open, and outcomes of searches
+      started before it opened change nothing, so users' slow queries cannot keep it shut.
+    - The wait outlives a close: reopening within `max_reset_s` of the last close doubles it
+      again, so clients that reopen it as soon as it closes meet ever longer pauses. After
+      `max_reset_s` closed it is back to `reset_s`.
     """
 
     def __init__(
         self,
         *,
-        trip_after: int = 2,
+        trip_clients: int = 3,
+        client_trip_after: int = 2,
         slow_s: float = 10.0,
+        window_s: float = 120.0,
+        client_pause_s: float = 60.0,
         reset_s: float = 60.0,
+        max_reset_s: float = 600.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self.trip_after = trip_after
+        if trip_clients < 2:
+            raise ValueError("trip_clients must be 2 or more: one client must not pause search for everyone")
+        self.trip_clients = trip_clients
+        self.client_trip_after = client_trip_after
         self.slow_s = slow_s
+        self.window_s = window_s
         self.reset_s = reset_s
+        self.max_reset_s = max_reset_s
         self._clock = clock
-        self._failures = 0
-        self._opened_at: float | None = None
-        self._trial_running = False
+        self._strikes = TTLCache(window_s, MAX_CLIENTS, clock)  # client -> bad searches in a row
+        self._paused = TTLCache(client_pause_s, MAX_CLIENTS, clock)  # client -> paused until
+        self._failing: OrderedDict[str, float] = OrderedDict()  # client -> its last bad search
+        self._open = False
+        self._probe_at = 0.0  # while open: when a probe may start
+        self._wait = reset_s
+        self._closed_at: float | None = None
+        self._probing = False
 
     @property
     def state(self) -> str:
-        if self._opened_at is None:
+        if not self._open:
             return "closed"
-        if self._clock() - self._opened_at >= self.reset_s:
-            return "half_open"
-        return "open"
+        return "half_open" if self._clock() >= self._probe_at else "open"
 
-    def before_call(self) -> bool:
-        """Admit a call or raise `busy`. True when the call is the half-open trial: only that
-        call may give the trial back (abandon)."""
-        state = self.state
-        if state == "open" or (state == "half_open" and self._trial_running):
-            assert self._opened_at is not None
-            retry = max(1, int(self.reset_s - (self._clock() - self._opened_at)))
-            raise HafAiError(
-                ErrorCode.BUSY, "search is paused after repeated slow or failed calls", retry_after_s=retry
-            )
-        if state == "half_open":
-            self._trial_running = True
-            return True
-        return False
+    def probe_due(self) -> bool:
+        return self.state == "half_open" and not self._probing
 
-    def abandon(self, trial: bool) -> None:
-        """The call admitted by before_call() told nothing about the upstream (no slot, a refused
-        query, a cancelled caller). If it was the trial, the trial is given back; any other
-        call (one admitted before the breaker opened) leaves the running trial alone."""
-        if trial:
-            self._trial_running = False
+    def admit(self, client: str) -> None:
+        """Raise `busy` unless `client` may start a search now."""
+        now = self._clock()
+        if self._open:
+            left = self._probe_at - now
+            raise _busy("search is paused: the search service is failing or slow", left if left > 0 else 5)
+        until = self._paused.get(client)
+        if until is not None:
+            raise _busy("search is paused for this client after its slow or failed searches", until - now)
 
-    def record(self, *, ok: bool, elapsed_s: float) -> None:
-        """An upstream outcome: `ok` is False only for the upstream failing (unreachable, 5xx,
-        timeout). A slow success counts as a failure. Any call's outcome is evidence, so it
-        moves the state (and ends a trial) whichever call it came from."""
-        self._trial_running = False
+    def record(self, client: str, *, ok: bool, elapsed_s: float) -> None:
+        """A user search's upstream outcome; `ok` is False only for the upstream failing."""
+        now = self._clock()
         if ok and elapsed_s <= self.slow_s:
-            self._failures = 0
-            self._opened_at = None
+            self._strikes.put(client, 0)
+            self._failing.clear()
             return
-        self._failures += 1
-        if self._opened_at is not None or self._failures >= self.trip_after:
-            self._opened_at = self._clock()
+        strikes = (self._strikes.get(client) or 0) + 1
+        if strikes >= self.client_trip_after:
+            self._paused.put(client, now + self._paused.ttl_s)
+            strikes = 0
+        self._strikes.put(client, strikes)
+        if self._open:
+            return
+        self._failing[client] = now
+        self._failing.move_to_end(client)  # oldest first, so the window prune can stop early
+        while self._failing and now - next(iter(self._failing.values())) > self.window_s:
+            self._failing.popitem(last=False)
+        if len(self._failing) >= self.trip_clients:
+            recent = self._closed_at is not None and now - self._closed_at < self.max_reset_s
+            self._wait = min(self._wait * 2, self.max_reset_s) if recent else self.reset_s
+            self._open, self._probe_at = True, now + self._wait
+            self._failing.clear()
+            log.warning("search breaker open for %.0f s: %d clients had slow or failed searches", self._wait,
+                        self.trip_clients)
+
+    def start_probe(self) -> None:
+        self._probing = True
+
+    def end_probe(self, verdict: str, elapsed_s: float = 0.0) -> None:
+        """The probe's outcome: "ok" (closes unless slow), "bad" (doubles the wait), "later" (a
+        busy upstream: wait again, not doubled) or "soon" (no slot: try again in a few seconds)."""
+        self._probing = False
+        if not self._open:
+            return
+        now = self._clock()
+        if verdict == "ok" and elapsed_s <= self.slow_s:
+            log.warning("search breaker closed: the probe search answered in %.1f s", elapsed_s)
+            self._open, self._closed_at = False, now
+        elif verdict == "soon":
+            self._probe_at = now + PROBE_RETRY_S
+        elif verdict == "later":
+            self._probe_at = now + self._wait
+        else:
+            self._wait = min(self._wait * 2, self.max_reset_s)
+            self._probe_at = now + self._wait
+            log.warning("search probe failed or slow; next probe in %.0f s", self._wait)
 
 
 class InFlightBudget:
@@ -137,93 +206,113 @@ class InFlightBudget:
         self._sem.release()
 
 
-log = logging.getLogger("haf_ai.controls")
-
-
 class SearchRunner:
     """Runs embedding-backed searches so that the load controls hold for the upstream's work,
     not just the caller's wait (plan Appendix B, items 2-4):
 
-    - one search per key at a time: identical concurrent misses share it (single flight);
+    - one search per key at a time: an identical search arriving while one runs, or waits for a
+      slot, joins it (single flight). Joining takes no slot and is not charged to the joiner;
+    - each client starts at most one search at a time, so one client holds at most one slot;
     - the search runs as its own task holding a budget slot until the upstream request really
-      ends. HiveSense keeps retrying the embedding server after a caller gives up (up to about
-      165 s: three attempts of 30, 60 and 60 s plus backoff), so the slot is not freed at the
-      caller's timeout;
+      ends (HiveSense retries its embedding server for up to about 165 s after a caller gives up;
+      the request's own timeout is 180 s), so the slot and the client's turn are not freed at
+      the caller's timeout;
     - the caller waits at most `wait_s`; a search still running answers `busy`, and its result,
-      when it comes, still fills the cache through `on_result`;
-    - the breaker judges upstream outcomes only: a refused query (4xx) or a caller cancelling
-      is not a failure of the search path.
+      when it comes, still fills the cache through `on_result` before the key is freed;
+    - the breaker judges upstream outcomes only: a refused query (4xx), a busy upstream (429)
+      or a caller cancelling is not a failure of the search path. While it is open, a search
+      call starts `probe` (HAF AI's own query, at most one at a time, in a budget slot).
     """
 
-    def __init__(self, breaker: CircuitBreaker, budget: InFlightBudget, *, wait_s: float) -> None:
+    def __init__(
+        self,
+        breaker: CircuitBreaker,
+        budget: InFlightBudget,
+        *,
+        wait_s: float,
+        probe: Callable[[], Awaitable[Any]] | None = None,
+    ) -> None:
         self.breaker = breaker
         self.budget = budget
         self.wait_s = wait_s
+        self.probe = probe
         self._running: dict[Any, asyncio.Task[Any]] = {}
+        self._clients: set[str] = set()  # clients with a search of their own in flight
+        # The running probe: held so that the event loop's weak reference is not the only one.
+        self._probe_task: asyncio.Task[None] | None = None
 
-    async def run(
-        self,
-        key: Any,
-        fetch: Callable[[], Awaitable[Any]],
-        on_result: Callable[[Any], None],
-        lookup: Callable[[], Any] | None = None,
-    ) -> Any:
-        """The result of fetch() for `key`, shared with any caller already waiting on it.
-        `lookup` reads the cache: a search that finished while this caller waited for a slot
-        is not run again."""
+    async def run(self, key: Any, fetch: Callable[[], Awaitable[Any]], on_result: Callable[[Any], None]) -> Any:
+        """The result of fetch() for `key`, shared with any caller already waiting on it."""
         task = self._running.get(key)
         if task is None:
-            trial = self.breaker.before_call()
-            try:
-                await self.budget.acquire()
-            except BaseException:
-                self.breaker.abandon(trial)
-                raise
-            # Waiting for the slot let other callers run: the same search may have started,
-            # or finished into the cache, meanwhile.
-            task = self._running.get(key)
-            found = lookup() if task is None and lookup is not None else None
-            if task is not None or found is not None:
-                self.budget.release()
-                self.breaker.abandon(trial)
-                if task is None:
-                    return found
-            else:
-                task = asyncio.create_task(self._work(key, fetch, on_result, trial))
-                task.add_done_callback(self._retrieve)
-                self._running[key] = task
-        assert task is not None
+            client = CLIENT.get()
+            if self.probe is not None and self.breaker.probe_due():
+                self.breaker.start_probe()
+                self._probe_task = asyncio.create_task(self._run_probe(self.probe))
+                self._probe_task.add_done_callback(self._retrieve)
+            self.breaker.admit(client)
+            if client in self._clients:
+                raise _busy("this client already has a search running; one at a time", 10)
+            # Registered before the slot is waited for: identical searches join it meanwhile.
+            task = asyncio.create_task(self._work(fetch, on_result, client))
+            self._clients.add(client)
+            self._running[key] = task
+            task.add_done_callback(functools.partial(self._done, key, client))
         try:
             return await asyncio.wait_for(asyncio.shield(task), timeout=self.wait_s)
         except TimeoutError:
-            raise HafAiError(
-                ErrorCode.BUSY, "the search is still running; ask again shortly", retry_after_s=10
-            ) from None
+            raise _busy("the search is still running; ask again shortly", 10) from None
 
-    async def _work(
-        self, key: Any, fetch: Callable[[], Awaitable[Any]], on_result: Callable[[Any], None], trial: bool
-    ) -> Any:
+    async def _work(self, fetch: Callable[[], Awaitable[Any]], on_result: Callable[[Any], None], client: str) -> Any:
+        await self.budget.acquire()  # `busy` for every caller of this search when no slot frees up
         started = time.monotonic()
         try:
             result = await fetch()
         except HafAiError as exc:
             if exc.code is ErrorCode.SOURCE_UNAVAILABLE:
-                self.breaker.record(ok=False, elapsed_s=time.monotonic() - started)
-            else:
-                self.breaker.abandon(trial)
-            raise
-        except BaseException:
-            self.breaker.abandon(trial)
+                self.breaker.record(client, ok=False, elapsed_s=time.monotonic() - started)
             raise
         else:
-            self.breaker.record(ok=True, elapsed_s=time.monotonic() - started)
+            self.breaker.record(client, ok=True, elapsed_s=time.monotonic() - started)
             on_result(result)
             return result
         finally:
             self.budget.release()
-            # Only this task's own entry: a later search for the key may have replaced it.
-            if self._running.get(key) is asyncio.current_task():
-                del self._running[key]
+
+    def _done(self, key: Any, client: str, task: asyncio.Task[Any]) -> None:
+        # Runs however the task ended, even cancelled before it started.
+        self._clients.discard(client)
+        if self._running.get(key) is task:
+            del self._running[key]
+        self._retrieve(task)
+
+    async def _run_probe(self, probe: Callable[[], Awaitable[Any]]) -> None:
+        verdict = "soon"  # cancelled or no slot: try again shortly
+        try:
+            await self.budget.acquire()
+        except HafAiError:
+            self.breaker.end_probe(verdict)
+            return
+        except BaseException:
+            self.breaker.end_probe(verdict)
+            raise
+        started = time.monotonic()
+        try:
+            await probe()
+            verdict = "ok"
+        except HafAiError as exc:
+            # A 429 says HiveSense is up but loaded; anything else means the probe, HAF AI's own
+            # fixed query, does not work: a refusal (4xx) included.
+            verdict = "later" if exc.code is ErrorCode.BUSY else "bad"
+            if exc.code is not ErrorCode.SOURCE_UNAVAILABLE and verdict == "bad":
+                log.error("the search probe was refused: %s", exc.message)
+        except Exception:
+            verdict = "bad"
+            log.exception("the search probe failed unexpectedly")
+        finally:
+            elapsed = time.monotonic() - started
+            self.budget.release()
+            self.breaker.end_probe(verdict, elapsed)
 
     @staticmethod
     def _retrieve(task: asyncio.Task[Any]) -> None:

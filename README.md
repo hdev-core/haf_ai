@@ -31,12 +31,62 @@ Errors come back as tool results, `{"error": {"code", "message"}}` with `isError
 `rate_limited` (with `retry_after_s`), `stale` and `cursor_expired`.
 
 **Search load controls.** HiveSense embeds the query on a model shared with live human search, so
-`search_posts` results are cached (10 minutes) and identical searches in flight share one call.
-At most two searches run at once, and a slot is held until HiveSense really finishes, even after
-the caller has stopped waiting (`busy`, "still running": asking again later finds the result in
-the cache). After two failed or slow (>10 s) searches in a row a circuit breaker pauses search
-for 60 seconds; a query HiveSense refuses does not count. `community`, `min_payout` and `nsfw` filter the top 40 results only, so a
-selective filter can return fewer posts than asked for (`underfilled: true`).
+`search_posts` is limited in several ways, each answering `busy` or `rate_limited` with
+`retry_after_s`. A client is the rate limiter's: an IPv4 address or an IPv6 /64 in HTTP mode,
+the one local user in stdio mode.
+
+- Results are cached (10 minutes). An identical search arriving while one runs, or waits for a
+  slot, joins it; joining takes no slot and does not count as the joining client's search.
+- At most two searches run at once, and each client runs at most one. A slot (and the client's
+  turn) is held until HiveSense really finishes, even after the caller stopped waiting (`busy`,
+  "still running": asking again later finds the result in the cache). HiveSense retries its
+  embedding server for up to about 165 s; HAF AI gives the request 180 s at most.
+- In HTTP mode, each client may search 10 times a minute, within its 60 tool calls a minute;
+  all clients together make at most 600 tool calls a minute.
+- A search that failed upstream or took over 10 s counts against the client that started it. A
+  query HiveSense refuses (4xx) or a busy HiveSense (429) does not count. After two such searches
+  in a row (within two minutes), that client alone is paused for 60 s.
+- Search pauses for everyone only when three different clients (`HAF_AI_BREAKER_CLIENTS`, at
+  least 2) had a failed or slow search within two minutes with no good search since. Users'
+  searches are then refused, and only HAF AI's own probe can resume search:
+  - The probe becomes due 60 s after the pause and runs with the next `search_posts` call
+    (`node_status` shows `half_open` until then), at most one at a time, in a search slot.
+  - It asks what a user search asks, for 5 posts instead of 40, with a fixed query and a random
+    suffix, so neither HAF AI's cache nor an edge cache can answer it. The answer must have the
+    shape user searches need.
+  - A failed, slow or refused probe doubles the wait, up to 10 minutes. A 429 waits again
+    without doubling; no free slot retries after 5 s.
+  - The wait outlives the pause: a pause within 10 minutes of the last one waits twice as long
+    as that one did.
+
+What this still allows:
+- **Clients acting together can pause search for everyone.** Three addresses with slow or failed
+  searches within two minutes are enough. One IPv6 /48, a home /56 (256 /64s) or a dual-stack
+  host is already several clients. Each pause soon after the last waits twice as long, up to
+  10 minutes, so re-pausing it as soon as it resumes gets it paused for longer and longer. The
+  attacker needs searches that fail or take over 10 s; with HiveSense healthy that means loading
+  it, for example through its public `/hivesense-api`, which slows human search anyway.
+- **About a dozen clients can keep both slots busy** with fresh queries while HiveSense is
+  healthy (each search takes a second or so). Everyone else then gets `busy`. One slow search
+  holds a slot for up to 180 s.
+- **The global limit is a shared kill switch.** About ten addresses at 60 calls a minute use up
+  the 600 a minute that all clients share; every tool call is then `rate_limited` for everyone.
+- **Many users behind one address are one client.** A hosted MCP platform calling from a few
+  egress addresses, or a NAT, shares one search at a time and 10 searches a minute among all its
+  users, and one of them can pause the rest for 60 s with two bad searches.
+- **Requests from a trusted proxy without a valid `X-Real-IP` share one client.** On a node,
+  Caddy must set the header for HAF AI's path (see `deploy/haf_api_node/README.md`); otherwise
+  every user is that one client, or, if the header is passed on from the caller, anyone can
+  claim any address.
+- **With fewer than three active clients** (a quiet node, or stdio mode) search never pauses for
+  everyone. A failing HiveSense then gets two bad searches from each client every minute or so.
+- **One good search clears the count** of clients with bad searches, so a HiveSense failing only
+  some of the time may never pause search for everyone; each client is still paused on its own.
+- HAF AI's limits are per replica. Several replicas multiply them; the node's HAProxy budget
+  backend remains the limit for all of them.
+
+`community`, `min_payout` and `nsfw` filter the top 40 results only, so a selective filter can
+return fewer posts than asked for (`underfilled: true`).
 
 ## Configuration (environment)
 
@@ -57,6 +107,8 @@ Unset and empty both mean the default. An upstream is switched off with `off`.
 | `HAF_AI_TRUSTED_PROXIES` | empty (addresses, CIDR ranges or host names whose `X-Real-IP` names the client; their requests without a valid header share one bucket) |
 | `HAF_AI_ALLOWED_HOSTS` / `HAF_AI_ALLOWED_ORIGINS` | empty (Host and Origin values `/mcp` accepts; empty checks them only on a loopback bind; `*` turns the check off) |
 | `HAF_AI_GLOBAL_RATE_LIMIT_PER_MIN` | `600` tool calls per minute from all clients together (`0`: none) |
+| `HAF_AI_SEARCH_RATE_LIMIT_PER_MIN` | `10` `search_posts` calls per client per minute in HTTP mode (`0`: only the general limit) |
+| `HAF_AI_BREAKER_CLIENTS` | `3` distinct clients whose searches must fail or be slow before search pauses for everyone |
 | `HAF_AI_PUBLIC_URL` | empty (the node's public address, shown by `node_status`) |
 | `HAF_AI_LOG_LEVEL` | `INFO` |
 | `HAF_AI_GIT_HASH` | set by the image build; served by `/version` |

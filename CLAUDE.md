@@ -79,7 +79,11 @@ other HAF apps; an upstream is switched off with the value `off`. See README.md 
   parts and excludes the delimiters around them; `tests/test_hardening.py` times hostile bodies.
   Clean only what is shown (threads clean replies until the budget is full, no further).
 - **Search goes through `SearchRunner`**: the breaker judges upstream failures only
-  (`source_unavailable`), never a refused query or a cancelled caller.
+  (`source_unavailable`), never a refused query, a 429 or a cancelled caller. Outcomes are
+  charged to the client that started the search (`controls.CLIENT`, set per request by the HTTP
+  middleware). One client can only pause itself: pausing everyone needs `breaker_clients`
+  distinct clients (at least 2), and only the probe resumes search, never a user's query. Every
+  probe outcome sets a time before the next probe: never let a probe be retried at once.
 - **hivemind `_v2` calls** (no `active_votes`) exist from 1.28.11; use
   `Upstreams.hivemind_vote_free`, which falls back to the plain call on an older node.
 - `return` is not allowed inside `except*`: re-raise there and catch outside.

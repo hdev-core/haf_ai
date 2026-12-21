@@ -40,6 +40,8 @@ services:
       HAF_AI_CACHE_TTL_S: ${HAF_AI_CACHE_TTL_S:-600}
       HAF_AI_RATE_LIMIT_PER_MIN: ${HAF_AI_RATE_LIMIT_PER_MIN:-60}
       HAF_AI_GLOBAL_RATE_LIMIT_PER_MIN: ${HAF_AI_GLOBAL_RATE_LIMIT_PER_MIN:-600}
+      HAF_AI_SEARCH_RATE_LIMIT_PER_MIN: ${HAF_AI_SEARCH_RATE_LIMIT_PER_MIN:-10}
+      HAF_AI_BREAKER_CLIENTS: ${HAF_AI_BREAKER_CLIENTS:-3}
       # X-Real-IP (set by Caddy, passed by Varnish and HAProxy) is trusted only from HAProxy,
       # the one peer in front of haf-ai; the name is looked up again every minute, as a
       # recreated container gets a new address.

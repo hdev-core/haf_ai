@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import math
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, TypeGuard
@@ -54,6 +55,14 @@ SEARCH_BODY_CHARS = 500
 # (about 165 s), so a search ends upstream before HAF AI stops waiting for it. The caller waits
 # HAF_AI_SEARCH_TIMEOUT_S at most (SearchRunner).
 SEARCH_UPSTREAM_TIMEOUT_S = 180.0
+# HAF AI's own query for testing whether an open search breaker may close. A random suffix makes
+# every probe a new URL: HiveSense marks search answers cacheable for 60 s, so a repeated URL
+# could be answered by an edge cache (Varnish, when HAF_AI_HIVESENSE_URL goes through the node's
+# public address) or by our own cache while the embedding model is down.
+PROBE_QUERY = "hive community posts"
+# The probe asks what a user search asks, for fewer posts: it tests the same path at a fraction
+# of the database work.
+PROBE_POSTS = 5
 
 GET_POSTS_FULL = 5  # up to this many ids: long text
 GET_POSTS_MAX = 20  # above GET_POSTS_FULL: snippets only
@@ -184,12 +193,27 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
 
     search_cache = TTLCache(settings.cache_ttl_s, settings.cache_max_entries)
     similar_cache = TTLCache(settings.cache_ttl_s, settings.cache_max_entries)
-    breaker = CircuitBreaker()
+    breaker = CircuitBreaker(trip_clients=settings.breaker_clients)
     threads_in_flight = asyncio.Semaphore(THREADS_IN_FLIGHT)
+
+    async def probe() -> None:
+        _cacheable(await up.hivesense_get(  # the answer must have the shape users' searches need
+            "/posts/search",
+            {
+                "q": f"{PROBE_QUERY} {secrets.token_hex(4)}",
+                "truncate": SEARCH_BODY_CHARS,
+                "result_limit": PROBE_POSTS,
+                "full_posts": PROBE_POSTS,
+                "observer": settings.observer,
+            },
+            timeout_s=SEARCH_UPSTREAM_TIMEOUT_S,
+        ))
+
     searches = SearchRunner(
         breaker,
         InFlightBudget(settings.search_slots, settings.search_queue_s),
         wait_s=settings.search_timeout_s,
+        probe=probe,
     )
 
     mcp = MCPServer(
@@ -463,9 +487,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
                         timeout_s=SEARCH_UPSTREAM_TIMEOUT_S,
                     ))
 
-                posts = await searches.run(
-                    key, fetch, lambda found: search_cache.put(key, found), lookup=lambda: search_cache.get(key)
-                )
+                posts = await searches.run(key, fetch, lambda found: search_cache.put(key, found))
 
             def keep(post: dict[str, Any]) -> bool:
                 if want and post.get("community") != want:
@@ -537,4 +559,5 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             "haf_ai_version": __version__,
         })
 
+    mcp._haf_ai_searches = searches  # type: ignore[attr-defined]  # read by the tests
     return mcp

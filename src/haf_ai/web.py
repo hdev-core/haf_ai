@@ -9,7 +9,9 @@ block one host is usually given.
 - Requests from a trusted proxy without a valid header share one bucket (logged once): they
   cannot be told apart, and serving them unmetered would let anything behind the proxy that
   drops the header skip the limit.
-Only tools/call requests are charged; an exhausted bucket answers a tool result with the
+Only tools/call requests are charged, search_posts also against its own stricter per-client
+limit; the bucket is also the client the search controls count (controls.CLIENT). An exhausted
+bucket answers a tool result with the
 `rate_limited` code, not an HTTP error, so the agent can read it. Every POST body is capped at
 MAX_BODY_BYTES: a tool call is a few hundred bytes.
 """
@@ -32,6 +34,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__
 from .config import Settings
+from .controls import CLIENT
 
 log = logging.getLogger("haf_ai.web")
 
@@ -171,9 +174,9 @@ async def client_bucket(scope: Scope, trusted: TrustedProxies) -> str:
     return NO_HEADER_BUCKET
 
 
-def _rate_limited_reply(request_id: Any, retry_after_s: float) -> bytes:
+def _rate_limited_reply(request_id: Any, retry_after_s: float, what: str = "tool calls") -> bytes:
     retry = max(1, int(retry_after_s + 0.999))
-    error = {"code": "rate_limited", "message": "too many tool calls from this client", "retry_after_s": retry}
+    error = {"code": "rate_limited", "message": f"too many {what} from this client", "retry_after_s": retry}
     result = {
         "content": [{"type": "text", "text": f"rate_limited: retry after {retry} s"}],
         "structuredContent": {"error": error},
@@ -202,10 +205,12 @@ class RateLimitMiddleware:
         limiter: RateLimiter,
         trusted: tuple[str, ...],
         global_limiter: RateLimiter | None = None,
+        search_limiter: RateLimiter | None = None,
     ) -> None:
         self.app = app
         self.limiter = limiter
         self.global_limiter = global_limiter
+        self.search_limiter = search_limiter
         self.trusted = TrustedProxies(trusted)
         self._warned_no_header = False
 
@@ -243,34 +248,50 @@ class RateLimitMiddleware:
                 return {"type": "http.request", "body": bytes(body), "more_body": False}
             return await receive()
 
-        wait, request_id = 0.0, None
-        if self.limiter.per_min > 0:
-            try:
-                wait, request_id = await self._check(scope, bytes(body))
-            except Exception:  # the limiter must never take the service down
-                log.exception("rate limiter failed; serving unmetered")
-                wait, request_id = 0.0, None
+        wait, what, request_id, bucket = 0.0, "", None, None
+        try:
+            wait, what, request_id, bucket = await self._check(scope, bytes(body))
+        except Exception:  # the limiter must never take the service down
+            log.exception("rate limiter failed; serving unmetered")
 
         if wait > 0:
-            await _send_json(send, 200, _rate_limited_reply(request_id, wait))
+            await _send_json(send, 200, _rate_limited_reply(request_id, wait, what))
             return
-        await self.app(scope, replay, send)
+        if bucket is None:
+            await self.app(scope, replay, send)
+            return
+        token = CLIENT.set(bucket)
+        try:
+            await self.app(scope, replay, send)
+        finally:
+            CLIENT.reset(token)
 
-    async def _check(self, scope: Scope, body: bytes) -> tuple[float, Any]:
+    async def _check(self, scope: Scope, body: bytes) -> tuple[float, str, Any, str | None]:
+        """(seconds to wait, what ran out, the request id, the client's bucket); the bucket is None
+        for anything but a tools/call."""
         try:
             message = json.loads(body)
         except (ValueError, RecursionError):
-            return 0.0, None  # not ours to judge; the MCP layer answers it
+            return 0.0, "", None, None  # not ours to judge; the MCP layer answers it
         if not isinstance(message, dict) or message.get("method") != "tools/call":
-            return 0.0, None
+            return 0.0, "", None, None
         bucket = await client_bucket(scope, self.trusted)
         if bucket == NO_HEADER_BUCKET and not self._warned_no_header:
             log.warning("a trusted proxy sent no valid X-Real-IP; such requests share one rate-limit bucket")
             self._warned_no_header = True
-        wait = self.limiter.take(bucket)
-        if not wait and self.global_limiter is not None and self.global_limiter.per_min > 0:
-            wait = self.global_limiter.take(GLOBAL_BUCKET)
-        return wait, message.get("id")
+        params = message.get("params")
+        search = isinstance(params, dict) and params.get("name") == "search_posts"
+        checks = [(self.limiter, bucket, "tool calls")]
+        if search and self.search_limiter is not None:
+            checks.append((self.search_limiter, bucket, "searches"))
+        if self.global_limiter is not None:
+            checks.append((self.global_limiter, GLOBAL_BUCKET, "tool calls"))
+        for limiter, key, what in checks:
+            if limiter.per_min > 0:
+                wait = limiter.take(key)
+                if wait:
+                    return wait, what, message.get("id"), bucket
+        return 0.0, "", message.get("id"), bucket
 
 
 def git_hash() -> str:
@@ -311,4 +332,5 @@ def http_app(mcp: Any, settings: Settings, host: str) -> ASGIApp:
         RateLimiter(settings.rate_limit_per_min),
         settings.trusted_proxies,
         RateLimiter(settings.global_rate_limit_per_min),
+        RateLimiter(settings.search_rate_limit_per_min),
     )

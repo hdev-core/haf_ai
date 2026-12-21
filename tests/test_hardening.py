@@ -20,7 +20,7 @@ from haf_ai.snippets import clean_title, plain_text, slim_post, snippet
 from haf_ai.threads import MAX_DEPTH, build_thread
 from haf_ai.upstream import Upstreams
 
-from .conftest import ROOT, FakeNode, settings
+from .conftest import ROOT, FakeNode, as_client, settings
 from .test_tools import payload
 from .test_tools_week2 import error_code
 
@@ -263,43 +263,13 @@ async def test_searches_queued_for_a_slot_still_share_one_call() -> None:
         return "found"
 
     runner = SearchRunner(CircuitBreaker(), InFlightBudget(slots=1, queue_s=2), wait_s=2)
-    blocker = asyncio.create_task(runner.run("other", fetch, lambda r: None))
+    blocker = asyncio.create_task(as_client("x", runner.run("other", fetch, lambda r: None)))
     await asyncio.sleep(0)
     results = await asyncio.gather(
-        *(runner.run("q", fetch, lambda r: cache.__setitem__("q", r), lookup=lambda: cache.get("q")) for _ in range(3))
+        *(as_client(f"c{i}", runner.run("q", fetch, lambda r: cache.__setitem__("q", r))) for i in range(3))
     )
     await blocker
     assert results == ["found"] * 3 and calls == 2  # "other" once, "q" once
-
-
-async def test_an_older_call_cannot_give_back_the_running_trial() -> None:
-    clock = Clock()
-    breaker = CircuitBreaker(trip_after=1, reset_s=60, clock=clock)
-    old_trial = breaker.before_call()  # admitted while closed
-    breaker.record(ok=False, elapsed_s=1)  # another call fails: open
-    clock.now += 60
-    assert breaker.before_call() is True  # the trial
-    breaker.abandon(old_trial)  # the older call ends with a refused query
-    with pytest.raises(HafAiError):
-        breaker.before_call()  # the trial is still running: nobody else gets in
-
-
-async def test_a_full_budget_gives_the_trial_back() -> None:
-    clock = Clock()
-    breaker = CircuitBreaker(trip_after=1, reset_s=60, clock=clock)
-    breaker.record(ok=False, elapsed_s=1)
-    clock.now += 60
-    budget = InFlightBudget(slots=1, queue_s=0.01)
-    await budget.acquire()  # the only slot is taken
-    runner = SearchRunner(breaker, budget, wait_s=1)
-
-    async def fetch() -> int:
-        return 1
-
-    with pytest.raises(HafAiError):
-        await runner.run("q", fetch, lambda r: None)
-    assert breaker.state == "half_open"
-    breaker.before_call()  # the trial is free again
 
 
 async def test_a_busy_upstream_does_not_trip_the_breaker(make_server, node) -> None:
@@ -433,13 +403,15 @@ async def test_searches_meeting_a_running_search_after_their_wait_join_it() -> N
 
     runner = SearchRunner(CircuitBreaker(), InFlightBudget(slots=2, queue_s=2), wait_s=2)
     blockers = [
-        asyncio.create_task(runner.run("b1", fetcher("b1", 0.02), lambda r: None)),
-        asyncio.create_task(runner.run("b2", fetcher("b2", 0.06), lambda r: None)),
+        asyncio.create_task(as_client("x1", runner.run("b1", fetcher("b1", 0.02), lambda r: None))),
+        asyncio.create_task(as_client("x2", runner.run("b2", fetcher("b2", 0.06), lambda r: None))),
     ]
     await asyncio.sleep(0)
     # Both wait for a slot; the first gets one at 0.02 s and starts "q"; the second gets one at
     # 0.06 s while "q" (0.2 s) is still running, and must join it.
-    results = await asyncio.gather(*(runner.run("q", fetcher("q", 0.2), lambda r: None) for _ in range(2)))
+    results = await asyncio.gather(
+        *(as_client(f"c{i}", runner.run("q", fetcher("q", 0.2), lambda r: None)) for i in range(2))
+    )
     await asyncio.gather(*blockers)
     assert results == ["q", "q"] and calls.count("q") == 1
 

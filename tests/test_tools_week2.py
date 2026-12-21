@@ -10,7 +10,7 @@ from mcp import Client
 
 from haf_ai import upstream
 
-from .conftest import ROOT
+from .conftest import ROOT, as_client
 from .test_tools import payload
 
 
@@ -158,26 +158,30 @@ async def test_search_refusals_do_not_trip_the_breaker(make_server, node) -> Non
     assert status["search_breaker"] == "closed"
 
 
-async def test_search_breaker_opens_after_two_failures(make_server, node) -> None:
+async def test_two_failed_searches_pause_that_client_only(make_server, node) -> None:
     node.search_error = (500, "embedding server error")
     async with Client(make_server()) as client:
         first = await client.call_tool("search_posts", {"query": "one"})
         second = await client.call_tool("search_posts", {"query": "two"})
         third = await client.call_tool("search_posts", {"query": "three"})
+        status = payload(await client.call_tool("node_status", {}))
     assert error_code(first) == error_code(second) == "source_unavailable"
     assert error_code(third) == "busy" and third.structured_content["error"]["retry_after_s"] > 0
+    assert "this client" in third.structured_content["error"]["message"]
     assert node.calls.count("GET /hivesense-api/posts/search") == 2
+    assert status["search_breaker"] == "closed"  # one client cannot pause search for everyone
 
 
 async def test_search_budget_answers_busy_when_full(make_server, node) -> None:
     node.search_delay_s = 0.5
-    async with Client(make_server(search_slots=1, search_queue_s=0.1)) as client:
-        results = await asyncio.gather(
-            client.call_tool("search_posts", {"query": "first"}),
-            client.call_tool("search_posts", {"query": "second"}),
-        )
+    srv = make_server(search_slots=1, search_queue_s=0.1)
+    results = await asyncio.gather(
+        as_client("a", srv.call_tool("search_posts", {"query": "first"})),
+        as_client("b", srv.call_tool("search_posts", {"query": "second"})),
+    )
     codes = sorted("ok" if not r.is_error else error_code(r) for r in results)
     assert codes == ["busy", "ok"]
+    assert any("budget is full" in r.structured_content["error"]["message"] for r in results if r.is_error)
 
 
 async def test_identical_concurrent_searches_share_one_upstream_call(make_server, node) -> None:
@@ -193,14 +197,15 @@ async def test_identical_concurrent_searches_share_one_upstream_call(make_server
 
 async def test_a_search_outliving_its_caller_keeps_its_slot_and_fills_the_cache(make_server, node) -> None:
     node.search_delay_s = 0.5
-    async with Client(make_server(search_slots=1, search_timeout_s=0.1, search_queue_s=0.05)) as client:
-        slow = await client.call_tool("search_posts", {"query": "slow"})
-        # The first search still holds the only slot upstream: another search is refused.
-        other = await client.call_tool("search_posts", {"query": "other"})
-        await asyncio.sleep(0.6)
-        later = await client.call_tool("search_posts", {"query": "slow"})
+    srv = make_server(search_slots=1, search_timeout_s=0.1, search_queue_s=0.05)
+    slow = await as_client("a", srv.call_tool("search_posts", {"query": "slow"}))
+    # The first search still holds the only slot upstream: another client's search is refused.
+    other = await as_client("b", srv.call_tool("search_posts", {"query": "other"}))
+    while srv._haf_ai_searches._running:  # noqa: ASYNC110  # the slow search ends after 0.5 s
+        await asyncio.sleep(0.01)
+    later = await as_client("c", srv.call_tool("search_posts", {"query": "slow"}))
     assert error_code(slow) == "busy" and "still running" in slow.structured_content["error"]["message"]
-    assert error_code(other) == "busy"
+    assert error_code(other) == "busy" and "other" not in node.search_queries
     assert not later.is_error and payload(later)["cached"]
     assert node.calls.count("GET /hivesense-api/posts/search") == 1
 

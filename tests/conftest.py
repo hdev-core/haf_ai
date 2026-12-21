@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from haf_ai.config import Settings
+from haf_ai.controls import CLIENT
 from haf_ai.server import build_server
 from haf_ai.upstream import Upstreams
 
@@ -17,6 +18,17 @@ FIXTURES = Path(__file__).parent / "fixtures"
 NODE = "https://node.test"
 ROOT = ("blocktrades", "haf-api-stack-1-28-8-release-notes-changes-since-1-28-6")
 REPLY = ("bilpcoinbpc", "tmozlv")
+
+
+async def as_client(name: str, awaitable: Any) -> Any:
+    """Await `awaitable` as the client `name` (what the HTTP middleware sets per request), in a
+    task of its own so that the setting does not leak into the caller."""
+
+    async def inner() -> Any:
+        CLIENT.set(name)
+        return await awaitable
+
+    return await asyncio.create_task(inner())
 
 
 def load(name: str) -> Any:
@@ -80,8 +92,12 @@ class FakeNode:
         self.search_error: tuple[int, str] | None = None
         # Seconds the search waits before answering (async: lets tests overlap calls).
         self.search_delay_s = 0.0
+        # Per query text (q): its own delay, and queries that fail with a 500.
+        self.search_delays: dict[str, float] = {}
+        self.failing_queries: set[str] = set()
         self.calls: list[str] = []
         self.search_queries: list[str] = []
+        self.raw_search_params: list[dict[str, str]] = []
 
     async def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -147,8 +163,13 @@ class FakeNode:
             return httpx.Response(200, json=self.status[path])
         if path == "/hivesense-api/posts/search":
             self.search_queries.append(request.url.params.get("q", ""))
-            if self.search_delay_s:
-                await asyncio.sleep(self.search_delay_s)
+            self.raw_search_params.append(dict(request.url.params))
+            q = request.url.params.get("q", "")
+            delay = self.search_delays.get(q, self.search_delay_s)
+            if delay:
+                await asyncio.sleep(delay)
+            if q in self.failing_queries:
+                return httpx.Response(500, json={"code": "XX000", "message": "embedding server error"})
             if self.search_error:
                 status, message = self.search_error
                 return httpx.Response(status, json={"code": "P0001", "message": message})

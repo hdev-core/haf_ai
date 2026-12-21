@@ -82,14 +82,25 @@ backend haf_ai {
 
 ## 5. `caddy/Caddyfile.tmpl`: the public route
 
-Add the prefix to the `@rest_apis` matcher. Its handler sets `X-Real-IP {client_ip}`, which
-HAF AI's per-client rate limit reads (trusted only from HAProxy, see
-`HAF_AI_TRUSTED_PROXIES` in `haf_ai.yaml`):
+Add the prefix to the `@rest_apis` matcher. From the haf_api_node 1.28.11 release (`ef4a126`)
+its handler imports `client_address`, which sets `X-Real-IP {client_ip}` and so replaces any
+value the caller sent. HAF AI reads that header for its per-client limits (trusting it only from
+HAProxy, see `HAF_AI_TRUSTED_PROXIES` in `haf_ai.yaml`).
 
 ```
 @rest_apis {
   path /hafah-api/* ... /haf-stats-api/* ... /haf-ai-api/*
 }
+```
+
+**Check this on the node before enabling the module.** On an older `Caddyfile.tmpl` only haf_fyp's
+handler sets the header. Then a caller's own `X-Real-IP` reaches HAF AI, so anyone can claim any
+address (several clients from one machine, or a victim's address); without one, every user is
+one shared client. On such a node, give HAF AI its own handler, a copy of `@haf_fyp_apis` with
+its `header_up X-Real-IP {client_ip}` line, rather than adding it to `@rest_apis`.
+
+```
+grep -n -A12 'handle @rest_apis' caddy/Caddyfile.tmpl | grep -E 'client_address|X-Real-IP'
 ```
 
 ## 6. `log_rotation/`: the module's log settings
@@ -130,6 +141,8 @@ The block:
 # HAF_AI_FRONTEND_URL=https://hive.blog
 # HAF_AI_HAF_STATS_URL=http://haproxy:7016   # with the haf-stats profile on
 # HAF_AI_RATE_LIMIT_PER_MIN=60
+# HAF_AI_SEARCH_RATE_LIMIT_PER_MIN=10
+# HAF_AI_BREAKER_CLIENTS=3   # distinct clients with bad searches before search pauses for all
 # HAF_AI_ALLOWED_HOSTS=*      # a node serving several site names
 ```
 
