@@ -46,6 +46,8 @@ class FakeNode:
             (r["author"], r["permlink"]): r for r in load("hivesense_by_ids.json") if r
         }
         self.hivesense_down = False
+        # A 200 that is not JSON (an HTML error page from a proxy in front of HiveSense).
+        self.hivesense_garbage = False
         # Ids HiveSense should answer null for, to exercise the hivemind fill-in.
         self.hivesense_hide: set[tuple[str, str]] = set()
         self.hivemind_gateway_down = False
@@ -56,6 +58,8 @@ class FakeNode:
             self.calls.append("hivesense.by_ids")
             if self.hivesense_down:
                 return httpx.Response(503, text="down")
+            if self.hivesense_garbage:
+                return httpx.Response(200, text="<html>bad gateway</html>")
             body = json.loads(request.content)
             keys = [(p["author"], p["permlink"]) for p in body["posts"]]
             rows = [None if k in self.hivesense_hide else self.hivesense_rows.get(k) for k in keys]

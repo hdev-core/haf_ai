@@ -77,7 +77,10 @@ class Upstreams:
             raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"HiveSense unreachable: {type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"HiveSense returned HTTP {resp.status_code}")
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "HiveSense returned a non-JSON response") from exc
         if not isinstance(data, list) or len(data) != len(ids):
             raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "HiveSense returned an unexpected shape")
         return data

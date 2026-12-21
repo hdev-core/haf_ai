@@ -55,6 +55,10 @@ def _parse_id(post_id: str) -> tuple[str, str]:
     return _check_post_id(author, permlink)
 
 
+def _key(pid: tuple[str, str]) -> str:
+    return f"{pid[0]}/{pid[1]}"
+
+
 def _bounded(value: int, low: int, high: int, name: str) -> int:
     if not low <= value <= high:
         raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"{name} must be between {low} and {high}")
@@ -73,6 +77,11 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             if owned:
                 await up.aclose()
 
+    def with_observer(params: dict[str, Any]) -> dict[str, Any]:
+        if settings.observer:
+            params["observer"] = settings.observer
+        return params
+
     mcp = MCPServer(
         name="haf-ai",
         title="HAF AI (Hive)",
@@ -84,11 +93,8 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
     async def discussion(author: str, permlink: str, max_replies: int, reply_chars: int) -> dict[str, Any]:
         max_replies = _bounded(max_replies, 0, 200, "max_replies")
         reply_chars = _bounded(reply_chars, 50, 2000, "reply_chars")
-        params: dict[str, Any] = {"author": author, "permlink": permlink}
-        if settings.observer:
-            params["observer"] = settings.observer
-        result = await up.hivemind("bridge.get_discussion", params)
-        key = f"{author}/{permlink}"
+        result = await up.hivemind("bridge.get_discussion", with_observer({"author": author, "permlink": permlink}))
+        key = _key((author, permlink))
         if not result or key not in result:
             raise HafAiError(ErrorCode.NOT_FOUND, f"no post {key}")
         return build_thread(
@@ -148,7 +154,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
                     for pid, row in zip(parsed, rows):
                         if row:
                             found[pid] = row
-                            sources[f"{pid[0]}/{pid[1]}"] = "hivesense"
+                            sources[_key(pid)] = "hivesense"
                 except HafAiError as exc:
                     if exc.code is not ErrorCode.SOURCE_UNAVAILABLE:
                         raise
@@ -160,22 +166,19 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             sem = asyncio.Semaphore(HIVEMIND_CONCURRENCY)
 
             async def fetch(pid: tuple[str, str]) -> None:
-                params: dict[str, Any] = {"author": pid[0], "permlink": pid[1]}
-                if settings.observer:
-                    params["observer"] = settings.observer
                 async with sem:
                     try:
-                        post = await up.hivemind("bridge.get_post", params)
+                        post = await up.hivemind("bridge.get_post", with_observer({"author": pid[0], "permlink": pid[1]}))
                     except HafAiError as exc:
                         if exc.code is ErrorCode.NOT_FOUND:
-                            not_found.append(f"{pid[0]}/{pid[1]}")
+                            not_found.append(_key(pid))
                             return
                         raise
                 if post:
                     found[pid] = post
-                    sources[f"{pid[0]}/{pid[1]}"] = "hivemind"
+                    sources[_key(pid)] = "hivemind"
                 else:
-                    not_found.append(f"{pid[0]}/{pid[1]}")
+                    not_found.append(_key(pid))
 
             try:
                 async with asyncio.TaskGroup() as tg:
@@ -188,7 +191,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             for pid in parsed:
                 if pid in found:
                     item = snippet(found[pid], settings.frontend_url, text_chars=chars)
-                    item["source"] = sources[f"{pid[0]}/{pid[1]}"]
+                    item["source"] = sources[_key(pid)]
                     posts.append(item)
             return ok_result({
                 "posts": posts,

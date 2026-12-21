@@ -103,6 +103,14 @@ async def test_get_posts_degrades_to_hivemind_when_hivesense_down(make_server, n
     assert not result.is_error and out["posts"][0]["source"] == "hivemind"
 
 
+async def test_get_posts_degrades_to_hivemind_when_hivesense_answers_non_json(make_server, node) -> None:
+    node.hivesense_garbage = True
+    async with Client(make_server()) as client:
+        result = await client.call_tool("get_posts", {"ids": [f"{ROOT[0]}/{ROOT[1]}"]})
+    out = payload(result)
+    assert not result.is_error and out["posts"][0]["source"] == "hivemind"
+
+
 async def test_get_posts_many_ids_are_snippets(make_server) -> None:
     ids = [f"{ROOT[0]}/{ROOT[1]}"] + [f"user{i}/p{i}" for i in range(7)]
     async with Client(make_server()) as client:

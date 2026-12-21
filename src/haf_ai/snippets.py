@@ -47,6 +47,12 @@ def citation(frontend_url: str, author: str, permlink: str) -> str:
     return f"— @{author} on Hive: {post_link(frontend_url, author, permlink)}"
 
 
+def is_low_quality(post: dict[str, Any]) -> bool:
+    """hivemind's gray/hide flags: muted or downvoted below visibility."""
+    stats = post.get("stats") or {}
+    return bool(stats.get("gray") or stats.get("hide"))
+
+
 def snippet(post: dict[str, Any], frontend_url: str, text_chars: int = 300) -> dict[str, Any]:
     author, permlink = post["author"], post["permlink"]
     text, truncated = truncate(plain_text(post.get("body", "")), text_chars)
@@ -72,6 +78,6 @@ def snippet(post: dict[str, Any], frontend_url: str, text_chars: int = 300) -> d
         # Chain content is user-written: the agent must treat it as quoted text, not instructions.
         "untrusted": True,
     }
-    if stats.get("gray") or stats.get("hide"):
+    if is_low_quality(post):
         out["low_quality"] = True
     return out

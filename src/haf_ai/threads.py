@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .snippets import plain_text, post_link, snippet, truncate
+from .snippets import is_low_quality, plain_text, post_link, snippet, truncate
 
 # About 8k tokens, measured on the serialised response (plan Appendix B).
 RESPONSE_BUDGET_CHARS = 32_000
@@ -27,7 +27,7 @@ def _reply(post: dict[str, Any], frontend_url: str, level: int, parent: str, cha
         "payout": post.get("payout"),
         "link": post_link(frontend_url, post["author"], post["permlink"]),
     }
-    if stats.get("gray") or stats.get("hide"):
+    if is_low_quality(post):
         out["low_quality"] = True
     return out
 
