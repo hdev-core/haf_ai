@@ -10,6 +10,7 @@ on:
     # Bare release tags (1.28.11, 1.29.0-rc2; not v1.28.11), as haf_api_node resolves them.
     tags: ["[0-9]+.[0-9]+.[0-9]+*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
