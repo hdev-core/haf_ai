@@ -23,8 +23,8 @@ jobs:
   python-lint:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: pip install -c constraints.txt -e ".[dev]"
@@ -34,8 +34,8 @@ jobs:
   python-tests:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: pip install -c constraints.txt -e ".[dev]"
@@ -45,7 +45,7 @@ jobs:
   hadolint:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: hadolint/hadolint-action@v3.1.0
         with:
           dockerfile: Dockerfile
@@ -53,7 +53,7 @@ jobs:
   compose-validate:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: git clone --depth 1 https://github.com/openhive-network/haf_api_node.git "$RUNNER_TEMP/haf_api_node"
       - run: pip install pyyaml
       - run: bash ci/compose_validate.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/haf_api_node"
@@ -67,7 +67,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - id: meta
         run: |
           # Exactly eight characters: haf_api_node pins *_VERSION to an 8-character short SHA.
