@@ -15,10 +15,13 @@ def payload(result: Any) -> dict[str, Any]:
     return data
 
 
-async def test_lists_three_read_only_tools(make_server) -> None:
+async def test_lists_the_seven_read_only_tools(make_server) -> None:
     async with Client(make_server()) as client:
         tools = (await client.list_tools()).tools
-    assert sorted(t.name for t in tools) == ["get_discussion", "get_posts", "resolve_url"]
+    assert sorted(t.name for t in tools) == [
+        "get_discussion", "get_posts", "get_ranked_posts", "node_status", "resolve_url",
+        "search_posts", "similar_posts",
+    ]
     assert all(t.annotations and t.annotations.read_only_hint for t in tools)
 
 
@@ -38,6 +41,7 @@ async def test_resolve_url_returns_bounded_ordered_thread(make_server, node) -> 
     levels = {root_key: 0}
     for reply in out["replies"]:
         key = f"{reply['author']}/{reply['permlink']}"
+        assert reply["untrusted"] is True  # user-written, like the post itself
         assert reply["parent"] in levels
         assert key in discussion[reply["parent"]]["replies"]
         assert reply["level"] == levels[reply["parent"]] + 1 <= 6

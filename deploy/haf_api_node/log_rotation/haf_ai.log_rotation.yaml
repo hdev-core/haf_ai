@@ -1,0 +1,4 @@
+services:
+  haf-ai:
+    logging:
+      driver: local

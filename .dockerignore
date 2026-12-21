@@ -1,0 +1,17 @@
+# Only what `pip install .` needs goes into the build context.
+.git/
+.github/
+.gitlab-ci.yml
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+**/__pycache__/
+*.egg-info/
+build/
+dist/
+tests/
+deploy/
+docker/
+*.md
+!README.md

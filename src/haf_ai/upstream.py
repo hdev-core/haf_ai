@@ -1,26 +1,66 @@
-"""Calls to the node's existing APIs: hivemind (JSON-RPC) and HiveSense (REST).
+"""Calls to the node's existing APIs: hivemind (JSON-RPC), HiveSense (REST) and status endpoints.
 
-Every failure is mapped to a typed HafAiError here, so tools never see raw HTTP errors.
+Every failure is mapped to a typed HafAiError here, so tools never see raw HTTP errors or
+unexpected shapes. Upstream bodies are read with a size cap: on a 1.28.8 node a thread's posts
+carry every vote.
 """
 
 from __future__ import annotations
 
+import asyncio
 import itertools
+import json
+import time
 from typing import Any
 
 import httpx
 
 from .config import Settings
 from .errors import ErrorCode, HafAiError
+from .snippets import strip_invisible
 
 _ids = itertools.count(1)
 
+# Largest upstream body read. A popular post with its votes is about 100 KB; a big thread on a
+# node without the `_v2` calls is a few MB.
+MAX_RESPONSE_BYTES = 20 * 1024 * 1024
+# How long an "unknown method" for the `_v2` calls is trusted before trying them again: a node
+# upgraded under the same URL (1.28.8 to 1.28.11) starts serving them.
+V2_RETRY_S = 600.0
 
-def _is_not_found(error: dict[str, Any]) -> bool:
-    # hivemind reports a missing post as an assert, e.g. "Post a/p does not exist".
-    text = str(error.get("data", {}).get("extension", {}).get("assertion_expression", ""))
-    text += " " + str(error.get("message", ""))
-    return "does not exist" in text or "not found" in text.lower()
+
+class UnknownMethod(HafAiError):
+    """The node's hivemind has no such method (e.g. a `_v2` call before 1.28.11)."""
+
+
+def _message(err: Any) -> str:
+    """An upstream error message, safe to show: capped, invisible characters removed."""
+    text = err.get("message", "") if isinstance(err, dict) else err
+    return strip_invisible(" ".join(str(text or "").split()))[:200]
+
+
+def _is_post_not_found(err: dict[str, Any]) -> bool:
+    # hivemind reports a missing post as an assert: "Post a/p does not exist". An unknown
+    # observer account ("Account x does not exist") is a configuration error, not this.
+    data = err.get("data")
+    extension = data.get("extension") if isinstance(data, dict) else None
+    expression = extension.get("assertion_expression", "") if isinstance(extension, dict) else ""
+    text = f"{expression} {err.get('message', '')}"
+    return "Post " in text and "does not exist" in text
+
+
+async def _read_json(resp: httpx.Response, source: str) -> Any:
+    size = 0
+    chunks: list[bytes] = []
+    async for chunk in resp.aiter_bytes():
+        size += len(chunk)
+        if size > MAX_RESPONSE_BYTES:
+            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"{source} returned more than {MAX_RESPONSE_BYTES} bytes")
+        chunks.append(chunk)
+    try:
+        return json.loads(b"".join(chunks))
+    except (ValueError, RecursionError) as exc:
+        raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"{source} returned a non-JSON response") from exc
 
 
 class Upstreams:
@@ -28,8 +68,11 @@ class Upstreams:
         self.settings = settings
         self._client = client or httpx.AsyncClient(
             timeout=settings.timeout_s,
-            headers={"User-Agent": "haf-ai/0.1"},
+            headers={"User-Agent": "haf-ai/0.2"},
         )
+        # Whether this node's hivemind serves the vote-free `_v2` bridge calls; None until tried.
+        self.has_v2: bool | None = None
+        self._v2_checked_at = 0.0
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -38,27 +81,91 @@ class Upstreams:
     def hivesense_enabled(self) -> bool:
         return bool(self.settings.hivesense_url)
 
+    async def _request(
+        self, source: str, method: str, url: str, *, timeout_s: float | None = None, **kwargs: Any
+    ) -> tuple[int, Any]:
+        """Status and parsed JSON body; transport errors and oversized bodies are typed.
+
+        The timeout is a deadline for the whole request: httpx's own applies to each read, so
+        a body sent a byte at a time would otherwise hold a search slot indefinitely."""
+        timeout = timeout_s if timeout_s is not None else self.settings.timeout_s
+        try:
+            async with asyncio.timeout(timeout):
+                async with self._client.stream(method, url, timeout=timeout, **kwargs) as resp:
+                    if resp.status_code == 429:
+                        raise HafAiError(ErrorCode.BUSY, f"{source} is rate-limiting this server", retry_after_s=10)
+                    if resp.status_code >= 500:
+                        raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"{source} returned HTTP {resp.status_code}")
+                    return resp.status_code, await _read_json(resp, source)
+        except (httpx.TimeoutException, TimeoutError) as exc:
+            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"{source} timed out") from exc
+        except httpx.HTTPError as exc:
+            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"{source} unreachable: {type(exc).__name__}") from exc
+
     async def hivemind(self, method: str, params: dict[str, Any]) -> Any:
         body = {"jsonrpc": "2.0", "method": method, "params": params, "id": next(_ids)}
-        try:
-            resp = await self._client.post(self.settings.hivemind_url, json=body)
-        except httpx.HTTPError as exc:
-            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"hivemind unreachable: {type(exc).__name__}") from exc
-        if resp.status_code >= 500:
-            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"hivemind returned HTTP {resp.status_code}")
-        try:
-            data = resp.json()
-        except ValueError as exc:
-            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "hivemind returned a non-JSON response") from exc
-        if "error" in data:
-            err = data["error"]
-            if _is_not_found(err):
+        status, data = await self._request("hivemind", "POST", self.settings.hivemind_url, json=body)
+        if not isinstance(data, dict):
+            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "hivemind returned an unexpected shape")
+        if data.get("error") is not None:
+            err = data["error"] if isinstance(data["error"], dict) else {"message": data["error"]}
+            message = str(err.get("message", ""))
+            if _is_post_not_found(err):
                 raise HafAiError(ErrorCode.NOT_FOUND, f"{method}: not found")
+            if "unknown method" in message:
+                raise UnknownMethod(ErrorCode.SOURCE_UNAVAILABLE, f"{method}: not served by this node")
             # The node gateway answers this when the hivemind backend is down behind HAProxy.
-            if "Unable to parse endpoint data" in str(err.get("message", "")):
+            if "Unable to parse endpoint data" in message:
                 raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "hivemind is not serving on this node")
-            raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"{method}: {err.get('message', 'error')}")
+            raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"{method}: {_message(err)}")
+        if status != 200:
+            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"hivemind returned HTTP {status}")
         return data.get("result")
+
+    async def hivemind_vote_free(self, method: str, params: dict[str, Any]) -> Any:
+        """`method`'s `_v2` form where the node serves it (no active_votes), else `method`.
+
+        1.28.8 has no `_v2` calls, 1.28.11 has them (plan Appendix A). An "unknown method" is
+        remembered for V2_RETRY_S, then the `_v2` call is tried again.
+        """
+        if self.has_v2 is False and time.monotonic() - self._v2_checked_at >= V2_RETRY_S:
+            self.has_v2 = None
+        if self.has_v2 is not False:
+            try:
+                result = await self.hivemind(f"{method}_v2", params)
+                self.has_v2 = True
+                return result
+            except UnknownMethod:
+                self.has_v2 = False
+                self._v2_checked_at = time.monotonic()
+        return await self.hivemind(method, params)
+
+    async def hivesense_get(self, path: str, params: dict[str, Any], *, timeout_s: float | None = None) -> Any:
+        """A GET under the HiveSense root, with its errors mapped to typed ones."""
+        if not self.hivesense_enabled:
+            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "HiveSense is not configured")
+        status, data = await self._request(
+            "HiveSense", "GET", f"{self.settings.hivesense_url}{path}", params=params, timeout_s=timeout_s
+        )
+        if status != 200:
+            # PostgREST error object: {"code", "message", ...}. A refused range or an unknown
+            # author or post lands here; a 404 without one is a node without the route.
+            message = _message(data) if isinstance(data, dict) else ""
+            if "does not exist" in message:
+                raise HafAiError(ErrorCode.NOT_FOUND, "HiveSense: not found")
+            # 400 is a refused argument (a range too wide, a bad query); anything else (404: a
+            # node without the route; 401/403: a gateway in front of it) is the node's side.
+            if status == 400:
+                raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"HiveSense refused the request: {message}")
+            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"HiveSense returned HTTP {status}")
+        return data
+
+    async def get_json(self, url: str) -> Any:
+        """A plain GET of a status endpoint (`/sync-status`, `/version`)."""
+        status, data = await self._request("status", "GET", url)
+        if status != 200:
+            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"HTTP {status}")
+        return data
 
     async def hivesense_posts_by_ids(self, ids: list[tuple[str, str]], truncate: int) -> list[dict | None]:
         """One entry per requested id, in order; None where HiveSense has no such post.
@@ -68,19 +175,14 @@ class Upstreams:
         """
         if not self.hivesense_enabled:
             raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "HiveSense is not configured")
-        body = {"posts": [{"author": a, "permlink": p} for a, p in ids], "truncate": truncate}
+        body: dict[str, Any] = {"posts": [{"author": a, "permlink": p} for a, p in ids], "truncate": truncate}
         if self.settings.observer:
             body["observer"] = self.settings.observer
-        try:
-            resp = await self._client.post(f"{self.settings.hivesense_url}/posts/by-ids", json=body)
-        except httpx.HTTPError as exc:
-            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"HiveSense unreachable: {type(exc).__name__}") from exc
-        if resp.status_code != 200:
-            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"HiveSense returned HTTP {resp.status_code}")
-        try:
-            data = resp.json()
-        except ValueError as exc:
-            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "HiveSense returned a non-JSON response") from exc
+        status, data = await self._request(
+            "HiveSense", "POST", f"{self.settings.hivesense_url}/posts/by-ids", json=body
+        )
+        if status != 200:
+            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"HiveSense returned HTTP {status}")
         if not isinstance(data, list) or len(data) != len(ids):
             raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "HiveSense returned an unexpected shape")
-        return data
+        return [row if isinstance(row, dict) else None for row in data]

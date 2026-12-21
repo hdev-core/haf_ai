@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -28,8 +29,16 @@ def settings(**overrides: Any) -> Settings:
         hivemind_url=NODE,
         hivesense_url=f"{NODE}/hivesense-api",
         frontend_url="https://hive.blog",
+        haf_stats_url=f"{NODE}/haf-stats-api",
         observer="",
         timeout_s=5.0,
+        search_timeout_s=5.0,
+        search_slots=2,
+        search_queue_s=0.2,
+        cache_ttl_s=600.0,
+        cache_max_entries=100,
+        rate_limit_per_min=60,
+        trusted_proxies=(),
     )
     base.update(overrides)
     return Settings(**base)
@@ -50,16 +59,42 @@ class FakeNode:
         self.hivesense_garbage = False
         # Ids HiveSense should answer null for, to exercise the hivemind fill-in.
         self.hivesense_hide: set[tuple[str, str]] = set()
+        # Answer by-ids with exactly this list (wrong rows, a short list...).
+        self.by_ids_answer: list[Any] | None = None
         self.hivemind_gateway_down = False
+        # Serve the vote-free `_v2` bridge calls, as 1.28.11 does (1.28.8 does not).
+        self.has_v2 = False
+        self.ranked = load("get_ranked_posts.json")
+        self.ranked_v2 = load("get_ranked_posts_v2.json")
+        self.similar = load("hivesense_similar.json")
+        self.search = load("hivesense_search.json")
+        self.head_state = load("hivemind_db_head_state.json")
+        self.status = {
+            "/hivesense-api/sync-status": load("hivesense_sync_status.json"),
+            "/hivesense-api/version": load("hivesense_version.json"),
+            "/haf-stats-api/sync-status": load("haf_stats_sync_status.json"),
+            "/haf-stats-api/version": load("haf_stats_version.json"),
+        }
+        self.haf_stats_down = False
+        # HiveSense search: answer with this HTTP status and PostgREST error message instead.
+        self.search_error: tuple[int, str] | None = None
+        # Seconds the search waits before answering (async: lets tests overlap calls).
+        self.search_delay_s = 0.0
         self.calls: list[str] = []
+        self.search_queries: list[str] = []
 
-    def handler(self, request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/hivesense-api/posts/by-ids":
+    async def handler(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET":
+            return await self.rest(path, request)
+        if path == "/hivesense-api/posts/by-ids":
             self.calls.append("hivesense.by_ids")
             if self.hivesense_down:
                 return httpx.Response(503, text="down")
             if self.hivesense_garbage:
                 return httpx.Response(200, text="<html>bad gateway</html>")
+            if self.by_ids_answer is not None:
+                return httpx.Response(200, json=self.by_ids_answer)
             body = json.loads(request.content)
             keys = [(p["author"], p["permlink"]) for p in body["posts"]]
             rows = [None if k in self.hivesense_hide else self.hivesense_rows.get(k) for k in keys]
@@ -73,6 +108,21 @@ class FakeNode:
                 200,
                 json={"error": {"code": -32602, "message": "Unable to parse endpoint data."}, "id": body["id"]},
             )
+        if method.endswith("_v2"):
+            if not self.has_v2:
+                return httpx.Response(
+                    200,
+                    json={
+                        "error": {"code": -32602, "message": f"Assert Exception:unknown method: {method}"},
+                        "id": body["id"],
+                    },
+                )
+            method = method[: -len("_v2")]
+        if method == "hive.db_head_state":
+            return httpx.Response(200, json=self.head_state)
+        if method == "bridge.get_ranked_posts":
+            data = self.ranked_v2 if body["method"].endswith("_v2") else self.ranked
+            return httpx.Response(200, json=data)
         key = (params["author"], params["permlink"])
         if method == "bridge.get_discussion":
             if key == ROOT:
@@ -86,6 +136,28 @@ class FakeNode:
                 return httpx.Response(200, json={"jsonrpc": "2.0", "result": post, "id": body["id"]})
             return httpx.Response(200, json=self.missing)
         return httpx.Response(200, json={"error": {"message": f"unknown method {method}"}, "id": body["id"]})
+
+    async def rest(self, path: str, request: httpx.Request) -> httpx.Response:
+        self.calls.append(f"GET {path}")
+        if path.startswith("/hivesense-api") and self.hivesense_down:
+            return httpx.Response(503, text="down")
+        if path.startswith("/haf-stats-api") and self.haf_stats_down:
+            return httpx.Response(503, text="down")
+        if path in self.status:
+            return httpx.Response(200, json=self.status[path])
+        if path == "/hivesense-api/posts/search":
+            self.search_queries.append(request.url.params.get("q", ""))
+            if self.search_delay_s:
+                await asyncio.sleep(self.search_delay_s)
+            if self.search_error:
+                status, message = self.search_error
+                return httpx.Response(status, json={"code": "P0001", "message": message})
+            return httpx.Response(200, json=self.search)
+        if path.endswith("/similar"):
+            if path == f"/hivesense-api/posts/{ROOT[0]}/{ROOT[1]}/similar":
+                return httpx.Response(200, json=self.similar)
+            return httpx.Response(400, json={"code": "P0001", "message": "Post does not exist"})
+        return httpx.Response(404, json={"message": "not found"})
 
 
 @pytest.fixture

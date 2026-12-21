@@ -1,0 +1,79 @@
+# HAF AI: a read-only MCP server (https://modelcontextprotocol.io) that gives AI assistants
+# citable access to Hive content through this node's own APIs: hivemind (bridge.*) and
+# HiveSense, plus haf_stats for its node_status tool. It holds no keys, signs nothing, calls
+# no LLM and keeps no database: one stateless container, like drone.
+#
+# Public endpoint: https://${PUBLIC_HOSTNAME}/haf-ai-api/mcp (MCP Streamable HTTP, stateless,
+# JSON responses). Caddy -> Varnish (pass, never cached: MCP requests are POSTs that must not
+# go through recv_cachable_post) -> HAProxy 7021 -> haf-ai:8000.
+#
+# On its own `haf-ai` profile, off by default, until registry.hive.blog carries a haf_ai tag
+# matching HIVE_API_NODE_VERSION. Until then set HAF_AI_IMAGE and HAF_AI_VERSION (see the
+# haf_ai block of .env.example) and add the profile to COMPOSE_PROFILES beside the node's
+# others (it needs `servers`, for HAProxy), e.g. COMPOSE_PROFILES=core,servers,apps,haf-ai.
+#
+# Soft dependencies only: hivemind and HiveSense being down makes the tools answer
+# `source_unavailable`, not the container unhealthy. /health is liveness only.
+# Settings: the values after `:-` are this node's defaults. Where one differs from the app's
+# own (the upstream URLs, the trusted proxy, the allowed hosts) it is because the app runs
+# here behind HAProxy on the node's network.
+services:
+  haf-ai:
+    image: ${HAF_AI_IMAGE:-${HIVE_API_NODE_REGISTRY:-registry.hive.blog}/haf_ai}:${HAF_AI_VERSION:-${HIVE_API_NODE_VERSION}}
+    profiles:
+      - haf-ai
+    environment:
+      # Upstreams on the node's internal network (HAProxy; HiveSense's API with its
+      # /hivesense-api prefix stripped, as Varnish strips it).
+      HAF_AI_NODE_URL: ${HAF_AI_NODE_URL:-http://haproxy:7002}
+      # What node_status shows as this node (never the internal address above).
+      HAF_AI_PUBLIC_URL: ${HAF_AI_PUBLIC_URL:-https://${PUBLIC_HOSTNAME}}
+      HAF_AI_HIVEMIND_URL: ${HAF_AI_HIVEMIND_URL:-http://haproxy:7002}
+      HAF_AI_HIVESENSE_URL: ${HAF_AI_HIVESENSE_URL:-http://haproxy:7011}
+      # haf_stats is its own profile: with it on, set http://haproxy:7016 for node_status.
+      HAF_AI_HAF_STATS_URL: ${HAF_AI_HAF_STATS_URL:-off}
+      HAF_AI_FRONTEND_URL: ${HAF_AI_FRONTEND_URL:-https://hive.blog}
+      HAF_AI_OBSERVER: ${HAF_AI_OBSERVER:-}
+      HAF_AI_TIMEOUT_S: ${HAF_AI_TIMEOUT_S:-15}
+      HAF_AI_SEARCH_TIMEOUT_S: ${HAF_AI_SEARCH_TIMEOUT_S:-15}
+      HAF_AI_SEARCH_SLOTS: ${HAF_AI_SEARCH_SLOTS:-2}
+      HAF_AI_CACHE_TTL_S: ${HAF_AI_CACHE_TTL_S:-600}
+      HAF_AI_RATE_LIMIT_PER_MIN: ${HAF_AI_RATE_LIMIT_PER_MIN:-60}
+      HAF_AI_GLOBAL_RATE_LIMIT_PER_MIN: ${HAF_AI_GLOBAL_RATE_LIMIT_PER_MIN:-600}
+      # X-Real-IP (set by Caddy, passed by Varnish and HAProxy) is trusted only from HAProxy,
+      # the one peer in front of haf-ai; the name is looked up again every minute, as a
+      # recreated container gets a new address.
+      HAF_AI_TRUSTED_PROXIES: ${HAF_AI_TRUSTED_PROXIES:-haproxy}
+      # The Host headers /mcp accepts (MCP's DNS-rebinding rule). A node serving several site
+      # names (CADDY_SITES) lists them all, or sets `*`: Caddy already admits only its sites.
+      HAF_AI_ALLOWED_HOSTS: ${HAF_AI_ALLOWED_HOSTS:-${PUBLIC_HOSTNAME},${PUBLIC_HOSTNAME}:*,haf-ai:*,localhost:*,127.0.0.1:*}
+      HAF_AI_ALLOWED_ORIGINS: ${HAF_AI_ALLOWED_ORIGINS:-}
+      HAF_AI_LOG_LEVEL: ${HAF_AI_LOG_LEVEL:-info}
+    command: ["haf-ai", "--http", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      # python:3.14-slim ships neither wget nor curl (as for haf-fyp-api).
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)\" 2>/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    depends_on:
+      # haproxy is in the `servers` profile: optional, as haf_fyp marks its cross-profile
+      # dependencies, so a node without that profile still has a valid compose project.
+      haproxy:
+        condition: service_healthy
+        required: false
+    restart: unless-stopped
+    # Stateless and keyless: nothing to write, no privilege to keep. (New to the stack: no
+    # other module sets these yet.)
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${HAF_AI_MEM_LIMIT:-512m}
+    pids_limit: 256
+    networks:
+      - haf-network

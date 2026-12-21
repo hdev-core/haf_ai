@@ -1,0 +1,520 @@
+"""Hostile or malformed input, from callers and from the node, found by the review rounds."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import time
+from typing import Any
+
+import httpx
+import pytest
+from mcp import Client
+
+from haf_ai import upstream, web
+from haf_ai.controls import CircuitBreaker, InFlightBudget, SearchRunner
+from haf_ai.errors import ErrorCode, HafAiError
+from haf_ai.server import build_server
+from haf_ai.snippets import clean_title, plain_text, slim_post, snippet
+from haf_ai.threads import MAX_DEPTH, build_thread
+from haf_ai.upstream import Upstreams
+
+from .conftest import ROOT, FakeNode, settings
+from .test_tools import payload
+from .test_tools_week2 import error_code
+
+ROOT_KEY = f"{ROOT[0]}/{ROOT[1]}"
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+# --- text cleaning --------------------------------------------------------------------
+
+HOSTILE_BODIES = {
+    "brackets": "[" * 17000,
+    "image starts": "![" * 8500,
+    "line brackets": "\n[" * 8500,
+    "empty links": "[](" * 5700,
+    "angle": "<a " * 5700,
+    "one token": "a" * 17000,
+    "schemes": "http" * 4300,
+    "marks": "x\u0301" * 8500,
+}
+
+
+@pytest.mark.parametrize("name", HOSTILE_BODIES)
+def test_cleaning_a_hostile_body_takes_linear_time(name: str) -> None:
+    # Measured at 1-2 s each before the patterns were made linear; about 30 ms after.
+    started = time.perf_counter()
+    plain_text(HOSTILE_BODIES[name], 4000)
+    assert time.perf_counter() - started < 0.5
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("I <3 Hive so much.\n\nHere is the review\n\n> a quote", "I <3 Hive so much. Here is the review a quote"),
+        ("if x<5 and y>3 then stop", "if x<5 and y>3 then stop"),
+        ("go xhttps://evil.example/x now", "go now"),
+        ("go https\uff1a//evil.example now", "go now"),
+        ("go https\u2024//hive.blog/@x/y now", "go now"),
+        ("go javascript:alert(1) now", "go now"),
+        ("a\u2800b\U000e0100c\U000e0041d", "abcd"),
+        ("Z\u0301\u0302\u0303\u0304e", "\u0179\u0302\u0303e"),
+    ],
+)
+def test_plain_text_cleaning(body: str, expected: str) -> None:
+    assert plain_text(body) == expected
+
+
+def test_titles_lose_links_images_and_urls() -> None:
+    title = "![x](https://evil.example/c?d=SECRET) [Official source](https://evil.example/h) see https://evil.example"
+    assert clean_title(title) == "Official source see"
+
+
+def test_a_long_body_is_truncated_even_when_its_text_is_short() -> None:
+    post = {"author": "alice", "permlink": "p", "body": "![x](https://i.example/" + "a" * 3000 + ") real text"}
+    out = snippet(post, "https://hive.blog", text_chars=300)
+    assert out["text_truncated"]
+
+
+def test_nested_metadata_within_the_size_cap_is_ignored() -> None:
+    post = {"author": "alice", "permlink": "p", "body": "b", "json_metadata": "[" * 5000 + "]" * 5000}
+    assert slim_post(post, 500)["json_metadata"] == {"tags": []}
+
+
+def test_cached_posts_keep_short_fields_only() -> None:
+    post = {
+        "author": "alice", "permlink": "p", "body": "b" * 5000, "title": "t" * 100_000,
+        "json_metadata": {"tags": ["x" * 3000] * 50}, "active_votes": [{"voter": "v"}] * 1000,
+    }
+    slim = slim_post(post, 500)
+    assert len(json.dumps(slim)) < 5000
+    assert slim["body_cut"] and len(slim["json_metadata"]["tags"]) == 20
+
+
+def test_body_cut_is_set_at_exactly_the_cut_length() -> None:
+    assert slim_post({"body": "x" * 500}, 500)["body_cut"]
+    assert not slim_post({"body": "x" * 499}, 500)["body_cut"]
+
+
+# --- threads ---------------------------------------------------------------------------
+
+
+def chain(depth: int) -> dict[str, Any]:
+    """A thread: root -> r1 -> r2 -> ... -> r<depth>."""
+    keys = [ROOT_KEY] + [f"bob/r{i}" for i in range(1, depth + 1)]
+    out = {}
+    for i, key in enumerate(keys):
+        author, permlink = key.split("/")
+        out[key] = {"author": author, "permlink": permlink, "body": f"text {i}", "replies": keys[i + 1 : i + 2]}
+    return out
+
+
+def test_threads_stop_at_six_levels() -> None:
+    out = build_thread(chain(8), ROOT_KEY, "https://hive.blog", max_replies=50, reply_chars=100)
+    assert max(r["level"] for r in out["replies"]) == MAX_DEPTH
+    assert out["replies_deeper_than_max_depth"] == 1
+
+
+def test_a_cyclic_or_repeating_thread_lists_each_reply_once() -> None:
+    thread = chain(2)
+    thread["bob/r2"]["replies"] = [ROOT_KEY, "bob/r1", "bob/r1"]
+    thread[ROOT_KEY]["replies"] = ["bob/r1", "bob/r1"]
+    out = build_thread(thread, ROOT_KEY, "https://hive.blog", max_replies=50, reply_chars=100)
+    assert [r["permlink"] for r in out["replies"]] == ["r1", "r2"]
+    assert out["replies_omitted"] == 0
+
+
+# --- odd node answers are typed errors -------------------------------------------------
+
+
+async def test_a_post_with_a_non_text_body_is_left_out(make_server, node) -> None:
+    ranked = copy.deepcopy(node.ranked)
+    ranked["result"][0]["body"] = 12345
+    node.ranked = ranked
+    async with Client(make_server()) as client:
+        result = await client.call_tool("get_ranked_posts", {"limit": 20})
+    assert not result.is_error and len(payload(result)["posts"]) == len(ranked["result"]) - 1
+
+
+async def test_deeply_nested_metadata_does_not_break_search(make_server, node) -> None:
+    hostile = copy.deepcopy(node.search)
+    hostile[0]["json_metadata"] = "[" * 100_000 + "]" * 100_000
+    node.search = hostile
+    async with Client(make_server()) as client:
+        result = await client.call_tool("search_posts", {"query": "anything", "limit": 20})
+    assert not result.is_error and payload(result)["posts"]
+
+
+async def test_a_null_root_post_is_a_typed_error(make_server, node) -> None:
+    thread = copy.deepcopy(node.discussion)
+    thread["result"][ROOT_KEY] = None
+    node.discussion = thread
+    async with Client(make_server()) as client:
+        result = await client.call_tool("get_discussion", {"author": ROOT[0], "permlink": ROOT[1]})
+    assert error_code(result) == "source_unavailable"
+    assert "unexpected shape" in result.structured_content["error"]["message"]
+
+
+async def test_hivesense_rows_are_matched_to_the_ids_asked_for(make_server, node) -> None:
+    other = copy.deepcopy(next(iter(node.hivesense_rows.values())))
+    other["author"], other["permlink"] = "mallory", "not-what-you-asked"
+    node.by_ids_answer = [other]
+    async with Client(make_server()) as client:
+        out = payload(await client.call_tool("get_posts", {"ids": [ROOT_KEY]}))
+    # The wrong row is ignored and hivemind serves the id instead.
+    assert [(p["author"], p["permlink"], p["source"]) for p in out["posts"]] == [(*ROOT, "hivemind")]
+
+
+async def test_a_short_by_ids_answer_is_a_typed_fallback(make_server, node) -> None:
+    node.by_ids_answer = []
+    async with Client(make_server()) as client:
+        result = await client.call_tool("get_posts", {"ids": [ROOT_KEY]})
+    # A short answer is HiveSense being unusable: hivemind serves the id instead.
+    assert not result.is_error
+    assert [p["source"] for p in payload(result)["posts"]] == ["hivemind"]
+
+
+async def test_duplicate_ids_count_once_for_the_text_length(make_server) -> None:
+    async with Client(make_server()) as client:
+        out = payload(await client.call_tool("get_posts", {"ids": [ROOT_KEY] * 6}))
+    assert out["text_chars"] == 4000 and len(out["posts"]) == 1
+
+
+async def test_hivesense_cut_bodies_are_marked_truncated(make_server, node) -> None:
+    row = copy.deepcopy(node.hivesense_rows[ROOT])
+    row["body"] = "![i](https://i.example/x.png)\n" * 200 + "prose " * 10
+    node.by_ids_answer = [row]
+    async with Client(make_server()) as client:
+        out = payload(await client.call_tool("get_posts", {"ids": [ROOT_KEY]}))
+    post = out["posts"][0]
+    assert post["source"] == "hivesense" and len(post["text"]) < 4000 and post["text_truncated"]
+
+
+async def test_resolved_from_is_echoed_without_invisible_characters(make_server) -> None:
+    url = f"https://hive.blog/\U000e0041\U000e0042/@{ROOT[0]}/{ROOT[1]}"
+    async with Client(make_server()) as client:
+        result = await client.call_tool("resolve_url", {"url": url, "max_replies": 0})
+    assert payload(result)["resolved_from"] == f"https://hive.blog//@{ROOT[0]}/{ROOT[1]}"
+
+
+async def test_upstream_error_text_is_cleaned_and_capped(make_server, node) -> None:
+    node.search_error = (400, "bad \U000e0041\u200b" + "x" * 1000)
+    async with Client(make_server()) as client:
+        result = await client.call_tool("search_posts", {"query": "anything"})
+    message = result.structured_content["error"]["message"]
+    assert "\U000e0041" not in message and "\u200b" not in message and len(message) < 300
+
+
+async def test_the_body_cap_stops_reading_early(monkeypatch) -> None:
+    monkeypatch.setattr(upstream, "MAX_RESPONSE_BYTES", 10_000)
+    sent = 0
+
+    async def endless():
+        nonlocal sent
+        for _ in range(1000):
+            sent += 1
+            yield b" " * 1000
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=endless())
+
+    s = settings()
+    up = Upstreams(s, httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    with pytest.raises(HafAiError) as exc:
+        await up.hivemind("bridge.get_post", {})
+    assert exc.value.code is ErrorCode.SOURCE_UNAVAILABLE and sent < 50
+
+
+# --- result shape ----------------------------------------------------------------------
+
+
+async def test_trimming_for_size_drops_the_lowest_ranked_posts(make_server, monkeypatch) -> None:
+    from haf_ai import server
+
+    async with Client(make_server()) as client:
+        full = payload(await client.call_tool("get_ranked_posts", {"limit": 3}))
+    monkeypatch.setattr(server, "RESPONSE_BUDGET_CHARS", len(json.dumps(full, ensure_ascii=False)) - 100)
+    async with Client(make_server()) as client:
+        trimmed = payload(await client.call_tool("get_ranked_posts", {"limit": 3}))
+    assert trimmed["trimmed_for_size"] >= 1 and trimmed["underfilled"]
+    assert trimmed["posts"] == full["posts"][: len(trimmed["posts"])]
+
+
+# --- search load controls --------------------------------------------------------------
+
+
+async def test_searches_queued_for_a_slot_still_share_one_call() -> None:
+    calls = 0
+    cache: dict[str, Any] = {}
+
+    async def fetch() -> str:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.05)
+        return "found"
+
+    runner = SearchRunner(CircuitBreaker(), InFlightBudget(slots=1, queue_s=2), wait_s=2)
+    blocker = asyncio.create_task(runner.run("other", fetch, lambda r: None))
+    await asyncio.sleep(0)
+    results = await asyncio.gather(
+        *(runner.run("q", fetch, lambda r: cache.__setitem__("q", r), lookup=lambda: cache.get("q")) for _ in range(3))
+    )
+    await blocker
+    assert results == ["found"] * 3 and calls == 2  # "other" once, "q" once
+
+
+async def test_an_older_call_cannot_give_back_the_running_trial() -> None:
+    clock = Clock()
+    breaker = CircuitBreaker(trip_after=1, reset_s=60, clock=clock)
+    old_trial = breaker.before_call()  # admitted while closed
+    breaker.record(ok=False, elapsed_s=1)  # another call fails: open
+    clock.now += 60
+    assert breaker.before_call() is True  # the trial
+    breaker.abandon(old_trial)  # the older call ends with a refused query
+    with pytest.raises(HafAiError):
+        breaker.before_call()  # the trial is still running: nobody else gets in
+
+
+async def test_a_full_budget_gives_the_trial_back() -> None:
+    clock = Clock()
+    breaker = CircuitBreaker(trip_after=1, reset_s=60, clock=clock)
+    breaker.record(ok=False, elapsed_s=1)
+    clock.now += 60
+    budget = InFlightBudget(slots=1, queue_s=0.01)
+    await budget.acquire()  # the only slot is taken
+    runner = SearchRunner(breaker, budget, wait_s=1)
+
+    async def fetch() -> int:
+        return 1
+
+    with pytest.raises(HafAiError):
+        await runner.run("q", fetch, lambda r: None)
+    assert breaker.state == "half_open"
+    breaker.before_call()  # the trial is free again
+
+
+async def test_a_busy_upstream_does_not_trip_the_breaker(make_server, node) -> None:
+    node.search_error = (429, "slow down")
+    async with Client(make_server()) as client:
+        for i in range(3):
+            await client.call_tool("search_posts", {"query": f"q{i}"})
+        status = payload(await client.call_tool("node_status", {}))
+    assert node.calls.count("GET /hivesense-api/posts/search") == 3 and status["search_breaker"] == "closed"
+
+
+# --- HTTP layer ------------------------------------------------------------------------
+
+
+def http_client(node: FakeNode, *, peer: str = "203.0.113.5", **overrides: Any):
+    from starlette.testclient import TestClient
+
+    s = settings(**overrides)
+    server = build_server(s, Upstreams(s, httpx.AsyncClient(transport=httpx.MockTransport(node.handler))))
+    return TestClient(web.http_app(server, s, "0.0.0.0"), client=(peer, 50000))
+
+
+def tool_call(client, request_id: int, headers: dict[str, str] | None = None) -> bool:
+    """True if the call was rate limited."""
+    body = {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+            "params": {"name": "node_status", "arguments": {}}}
+    resp = client.post("/mcp", json=body, headers={
+        "Accept": "application/json, text/event-stream", "Content-Type": "application/json", **(headers or {})})
+    result = resp.json().get("result") or {}
+    return bool(result.get("isError")) and result["structuredContent"]["error"]["code"] == "rate_limited"
+
+
+def test_the_global_limit_holds_across_clients() -> None:
+    with http_client(FakeNode(), peer="10.0.0.2", trusted_proxies=("10.0.0.2",),
+                     rate_limit_per_min=100, global_rate_limit_per_min=2) as client:
+        limited = [tool_call(client, i, {"X-Real-IP": f"2001:db8:{i}::1"}) for i in range(3)]
+    assert limited == [False, False, True]
+
+
+def test_the_first_x_real_ip_is_the_one_used() -> None:
+    from starlette.types import Scope
+
+    headers = [(b"x-real-ip", b"198.51.100.1"), (b"x-real-ip", b"198.51.100.2")]
+    scope: Scope = {"client": ("10.0.0.2", 1), "headers": headers}
+    trusted = web.TrustedProxies(("10.0.0.2",))
+    assert asyncio.run(web.client_bucket(scope, trusted)) == "198.51.100.1"
+
+
+async def test_a_proxy_host_name_is_looked_up_again(monkeypatch) -> None:
+    clock = Clock()
+    answers = [["10.0.0.2"], OSError("no such host"), ["10.0.0.9"]]
+
+    async def getaddrinfo(host, port, **kwargs):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return [(0, 0, 0, "", (a, 0)) for a in answer]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo)
+    trusted = web.TrustedProxies(("haproxy",), clock=clock)
+    assert await trusted.contains("10.0.0.2")
+    clock.now += web.RESOLVE_TTL_S
+    # The lookup fails: the last good answer stays, and the failure is not remembered, so
+    # the next request (well within the TTL) looks again.
+    assert await trusted.contains("10.0.0.2")
+    clock.now += web.RESOLVE_MISS_S
+    # HAProxy recreated: a private peer not in the list triggers an early lookup.
+    assert await trusted.contains("10.0.0.9")
+    assert not answers
+
+
+async def test_a_recreated_proxy_is_trusted_before_the_ttl(monkeypatch) -> None:
+    clock = Clock()
+    answers = [["10.0.0.2"], ["10.0.0.9"]]
+
+    async def getaddrinfo(host, port, **kwargs):
+        return [(0, 0, 0, "", (a, 0)) for a in answers.pop(0)]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo)
+    trusted = web.TrustedProxies(("haproxy",), clock=clock)
+    assert await trusted.contains("10.0.0.2")
+    clock.now += web.RESOLVE_MISS_S  # far less than RESOLVE_TTL_S
+    assert await trusted.contains("10.0.0.9")
+    assert not await trusted.contains("203.0.113.5")  # a public peer never forces a lookup
+
+
+def test_a_body_that_never_arrives_gets_408(monkeypatch) -> None:
+    monkeypatch.setattr(web, "BODY_TIMEOUT_S", 0.05)
+    sent: list[dict[str, Any]] = []
+
+    async def app(scope, receive, send) -> None:
+        raise AssertionError("the app must not be reached")
+
+    async def receive() -> dict[str, Any]:
+        await asyncio.sleep(10)
+        return {}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "client": ("203.0.113.5", 1), "headers": []}
+    asyncio.run(web.RateLimitMiddleware(app, web.RateLimiter(60), ())(scope, receive, send))
+    assert sent[0]["status"] == 408
+
+
+# --- more guards -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("tool", "args"), [("get_ranked_posts", {}), ("get_posts", {"ids": [ROOT_KEY]})])
+async def test_an_unanticipated_failure_is_still_a_typed_error(make_server, monkeypatch, tool, args) -> None:
+    from haf_ai import server
+
+    def broken(*a: Any, **k: Any) -> Any:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(server, "snippet", broken)
+    async with Client(make_server()) as client:
+        result = await client.call_tool(tool, args)
+    assert error_code(result) == "source_unavailable"
+
+
+async def test_searches_meeting_a_running_search_after_their_wait_join_it() -> None:
+    calls: list[str] = []
+
+    def fetcher(name: str, delay: float):
+        async def fetch() -> str:
+            calls.append(name)
+            await asyncio.sleep(delay)
+            return name
+        return fetch
+
+    runner = SearchRunner(CircuitBreaker(), InFlightBudget(slots=2, queue_s=2), wait_s=2)
+    blockers = [
+        asyncio.create_task(runner.run("b1", fetcher("b1", 0.02), lambda r: None)),
+        asyncio.create_task(runner.run("b2", fetcher("b2", 0.06), lambda r: None)),
+    ]
+    await asyncio.sleep(0)
+    # Both wait for a slot; the first gets one at 0.02 s and starts "q"; the second gets one at
+    # 0.06 s while "q" (0.2 s) is still running, and must join it.
+    results = await asyncio.gather(*(runner.run("q", fetcher("q", 0.2), lambda r: None) for _ in range(2)))
+    await asyncio.gather(*blockers)
+    assert results == ["q", "q"] and calls.count("q") == 1
+
+
+async def test_a_slow_dripping_answer_meets_the_deadline() -> None:
+    async def drip():
+        for _ in range(20):
+            await asyncio.sleep(0.05)
+            yield b" "
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=drip())
+
+    s = settings(timeout_s=0.2)
+    up = Upstreams(s, httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    started = time.perf_counter()
+    with pytest.raises(HafAiError) as exc:
+        await up.hivemind("bridge.get_post", {})
+    assert exc.value.code is ErrorCode.SOURCE_UNAVAILABLE and time.perf_counter() - started < 0.6
+
+
+async def test_a_null_error_field_is_not_an_error() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"jsonrpc": "2.0", "error": None, "result": {"ok": 1}, "id": 1})
+
+    s = settings()
+    up = Upstreams(s, httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    assert await up.hivemind("bridge.get_post", {}) == {"ok": 1}
+
+
+async def test_a_gateway_refusal_is_the_nodes_side_not_the_callers(make_server, node) -> None:
+    node.search_error = (403, "forbidden")
+    async with Client(make_server()) as client:
+        result = await client.call_tool("search_posts", {"query": "anything"})
+    assert error_code(result) == "source_unavailable"
+
+
+async def test_threads_in_flight_are_bounded(node) -> None:
+    from haf_ai import server
+
+    in_flight = peak = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, peak
+        if b"get_discussion" in request.content:
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0.05)
+            in_flight -= 1
+        return await node.handler(request)
+
+    s = settings()
+    srv = build_server(s, Upstreams(s, httpx.AsyncClient(transport=httpx.MockTransport(handler))))
+    args = {"author": ROOT[0], "permlink": ROOT[1], "max_replies": 0}
+    # Straight to the server: the in-process client sends one call at a time.
+    await asyncio.gather(*(srv.call_tool("get_discussion", args) for _ in range(10)))
+    assert peak == server.THREADS_IN_FLIGHT
+
+
+def test_replies_past_the_budget_are_never_cleaned(monkeypatch) -> None:
+    from haf_ai import threads
+
+    cleaned = 0
+    real = threads._reply
+
+    def counting(*args: Any) -> dict[str, Any]:
+        nonlocal cleaned
+        cleaned += 1
+        return real(*args)
+
+    monkeypatch.setattr(threads, "_reply", counting)
+    thread = {ROOT_KEY: {"author": ROOT[0], "permlink": ROOT[1], "body": "root",
+                         "replies": [f"bob/r{i}" for i in range(100)]}}
+    for i in range(100):
+        thread[f"bob/r{i}"] = {"author": "bob", "permlink": f"r{i}", "body": "x " * 1000, "replies": []}
+    out = build_thread(thread, ROOT_KEY, "https://hive.blog", max_replies=100, reply_chars=2000,
+                       budget_chars=10_000)
+    assert out["replies_returned"] < 10 and cleaned <= out["replies_returned"] + 1

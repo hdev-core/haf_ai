@@ -7,7 +7,19 @@ from dataclasses import dataclass
 
 
 def _env(name: str, default: str) -> str:
-    return os.environ.get(f"HAF_AI_{name}", default).strip()
+    """HAF_AI_<name>; unset and empty alike give the default, as in the other HAF apps
+    (haf_fyp's env_or_default). An upstream is switched off with the value `off`."""
+    value = os.environ.get(f"HAF_AI_{name}", "").strip()
+    return value or default
+
+
+def _url(name: str, default: str) -> str:
+    value = _env(name, default)
+    return "" if value.lower() == "off" else value.rstrip("/")
+
+
+def _list(name: str) -> tuple[str, ...]:
+    return tuple(v.strip() for v in _env(name, "").split(",") if v.strip())
 
 
 @dataclass(frozen=True)
@@ -16,22 +28,61 @@ class Settings:
     node_url: str
     # hivemind is reached as JSON-RPC at the node root (the gateway routes bridge.* to it).
     hivemind_url: str
-    # HiveSense REST root; empty disables HiveSense (degraded mode).
+    # HiveSense REST root; "" (HAF_AI_HIVESENSE_URL=off) disables HiveSense (degraded mode).
     hivesense_url: str
     # Front end used for citation links until the citation resolver exists (plan §3).
     frontend_url: str
+    # haf_stats REST root, read by node_status; "" (HAF_AI_HAF_STATS_URL=off) leaves it out.
+    haf_stats_url: str
     # Account whose mute lists filter results; empty means no observer.
     observer: str
     timeout_s: float
+    # Embedding-backed search (plan Appendix B): per-call timeout, in-flight slots, queue wait.
+    search_timeout_s: float
+    search_slots: int
+    search_queue_s: float
+    # Result cache for search and similar_posts.
+    cache_ttl_s: float
+    cache_max_entries: int
+    # Per-client tool calls per minute in HTTP mode; 0 disables the limit.
+    rate_limit_per_min: int
+    # Peers whose X-Real-IP header names the client (the node's Caddy, through Varnish and
+    # HAProxy); comma-separated addresses or CIDR ranges.
+    trusted_proxies: tuple[str, ...]
+    # Host and Origin values HTTP mode accepts (comma-separated; a `host:*` entry matches any
+    # port). Empty: the MCP SDK's default, which checks them only on a loopback bind. `*`: no
+    # check, for a node whose Caddy already admits only its own site names.
+    allowed_hosts: tuple[str, ...] = ()
+    allowed_origins: tuple[str, ...] = ()
+    log_level: str = "INFO"
+    # The node's public address, shown by node_status; empty leaves it out (node_url is often
+    # an internal address such as http://haproxy:7002).
+    public_url: str = ""
+    # Tool calls per minute from all clients together (HTTP mode; 0: no global limit). A client
+    # with many addresses (an IPv6 /48 holds 65,536 /64 buckets) still meets this one.
+    global_rate_limit_per_min: int = 0
 
     @classmethod
     def from_env(cls) -> Settings:
-        node = _env("NODE_URL", "https://testapi.hivescan.info").rstrip("/")
+        node = _env("NODE_URL", "https://api.hive.blog").rstrip("/")
         return cls(
             node_url=node,
             hivemind_url=_env("HIVEMIND_URL", node).rstrip("/"),
-            hivesense_url=_env("HIVESENSE_URL", f"{node}/hivesense-api").rstrip("/"),
+            hivesense_url=_url("HIVESENSE_URL", f"{node}/hivesense-api"),
             frontend_url=_env("FRONTEND_URL", "https://hive.blog").rstrip("/"),
+            haf_stats_url=_url("HAF_STATS_URL", f"{node}/haf-stats-api"),
             observer=_env("OBSERVER", ""),
             timeout_s=float(_env("TIMEOUT_S", "15")),
+            search_timeout_s=float(_env("SEARCH_TIMEOUT_S", "15")),
+            search_slots=int(_env("SEARCH_SLOTS", "2")),
+            search_queue_s=float(_env("SEARCH_QUEUE_S", "2")),
+            cache_ttl_s=float(_env("CACHE_TTL_S", "600")),
+            cache_max_entries=int(_env("CACHE_MAX_ENTRIES", "1000")),
+            rate_limit_per_min=int(_env("RATE_LIMIT_PER_MIN", "60")),
+            trusted_proxies=_list("TRUSTED_PROXIES"),
+            allowed_hosts=_list("ALLOWED_HOSTS"),
+            allowed_origins=_list("ALLOWED_ORIGINS"),
+            log_level=_env("LOG_LEVEL", "INFO").upper(),
+            public_url=_env("PUBLIC_URL", "").rstrip("/"),
+            global_rate_limit_per_min=int(_env("GLOBAL_RATE_LIMIT_PER_MIN", "600")),
         )

@@ -1,0 +1,3 @@
+# LF everywhere, as in haf_fyp: shell scripts and the Dockerfile run in Linux containers.
+* text=auto eol=lf
+*.png binary

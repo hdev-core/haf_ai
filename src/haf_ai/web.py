@@ -1,0 +1,314 @@
+"""HTTP mode: the MCP endpoint at /mcp, /health and /version, and the per-client rate limit.
+
+The limit is per client IP for everyone, as on the rest of the node (plan Appendix B, "Safety
+and identity"). The client IP is the X-Real-IP header the node's Caddy sets, trusted only from
+the configured proxies; otherwise the peer address. An IPv6 client is limited per /64, the
+block one host is usually given.
+- If the limiter itself fails, the request is served unmetered and the failure is logged
+  (haf_fyp's rule).
+- Requests from a trusted proxy without a valid header share one bucket (logged once): they
+  cannot be told apart, and serving them unmetered would let anything behind the proxy that
+  drops the header skip the limit.
+Only tools/call requests are charged; an exhausted bucket answers a tool result with the
+`rate_limited` code, not an HTTP error, so the agent can read it. Every POST body is capped at
+MAX_BODY_BYTES: a tool call is a few hundred bytes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import logging
+import os
+import socket
+import time
+from typing import Any
+
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from . import __version__
+from .config import Settings
+
+log = logging.getLogger("haf_ai.web")
+
+MAX_BUCKETS = 50_000
+MAX_BODY_BYTES = 64 * 1024
+# How long a trusted proxy's resolved host name is used before it is looked up again (a
+# recreated HAProxy container gets a new address), and how often a private peer missing from
+# the list may force an early lookup.
+RESOLVE_TTL_S = 60.0
+RESOLVE_MISS_S = 5.0
+# How long a request body may take to arrive.
+BODY_TIMEOUT_S = 10.0
+GLOBAL_BUCKET = "*"
+# The bucket shared by trusted-proxy requests without a valid X-Real-IP.
+NO_HEADER_BUCKET = "trusted-proxy-without-x-real-ip"
+
+Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+class RateLimiter:
+    """A token bucket per client: `per_min` calls per minute, refilled continuously."""
+
+    def __init__(self, per_min: int, clock: Any = time.monotonic) -> None:
+        self.per_min = per_min
+        self._clock = clock
+        self._buckets: dict[str, tuple[float, float]] = {}
+
+    def take(self, client: str) -> float:
+        """0 if the call may go ahead, else the seconds until it could."""
+        now = self._clock()
+        rate = self.per_min / 60.0
+        tokens, last = self._buckets.get(client, (float(self.per_min), now))
+        tokens = min(float(self.per_min), tokens + (now - last) * rate)
+        if tokens >= 1:
+            self._buckets[client] = (tokens - 1, now)
+            self._prune()
+            return 0.0
+        self._buckets[client] = (tokens, now)
+        return (1 - tokens) / rate
+
+    def _prune(self) -> None:
+        if len(self._buckets) <= MAX_BUCKETS:
+            return
+        # A bucket idle for a minute has refilled: it carries no state worth keeping.
+        now = self._clock()
+        for key in [k for k, (_, last) in self._buckets.items() if now - last >= 60]:
+            del self._buckets[key]
+        # Still too many (a flood of fresh addresses): drop the least recently charged half.
+        if len(self._buckets) > MAX_BUCKETS:
+            for key in sorted(self._buckets, key=lambda k: self._buckets[k][1])[: MAX_BUCKETS // 2]:
+                del self._buckets[key]
+
+
+class TrustedProxies:
+    """The configured proxies: addresses, CIDR ranges or host names (`haproxy`, resolved and
+    looked up again after RESOLVE_TTL_S). In the node's compose stack the peer is the HAProxy
+    container, whose address changes when it is recreated."""
+
+    def __init__(self, entries: tuple[str, ...], clock: Any = time.monotonic) -> None:
+        self._clock = clock
+        self._networks: list[Network] = []
+        self._hosts: list[str] = []
+        for entry in entries:
+            try:
+                self._networks.append(ipaddress.ip_network(entry, strict=False))
+            except ValueError:
+                self._hosts.append(entry)
+        self._resolved: list[Network] = []
+        self._resolved_at: float | None = None
+
+    async def _resolve(self) -> None:
+        loop = asyncio.get_running_loop()
+        resolved: list[Network] = []
+        for host in self._hosts:
+            try:
+                infos = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            except OSError as exc:
+                log.warning("trusted proxy %r does not resolve: %s", host, exc)
+                return  # keep the last good answer; a failed lookup is not cached
+            resolved += [ipaddress.ip_network(str(info[4][0]).split("%")[0]) for info in infos]
+        self._resolved, self._resolved_at = resolved, self._clock()
+
+    def _age(self) -> float:
+        return float("inf") if self._resolved_at is None else self._clock() - self._resolved_at
+
+    async def contains(self, peer: str) -> bool:
+        address = _address(peer)
+        if address is None:
+            return False
+        if any(address in network for network in self._networks):
+            return True
+        if not self._hosts:
+            return False
+        if self._age() >= RESOLVE_TTL_S:
+            await self._resolve()
+        if any(address in network for network in self._resolved):
+            return True
+        # A private peer that is not in the list may be the proxy, recreated with a new
+        # address: look again, at most every RESOLVE_MISS_S.
+        if address.is_private and self._age() >= RESOLVE_MISS_S:
+            await self._resolve()
+            return any(address in network for network in self._resolved)
+        return False
+
+
+def _address(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        address = ipaddress.ip_address(text.strip())
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return address.ipv4_mapped
+    return address
+
+
+def bucket_key(text: str) -> str | None:
+    """The rate-limit bucket of an address: itself for IPv4, its /64 for IPv6; None if `text`
+    is not an address."""
+    address = _address(text)
+    if address is None:
+        return None
+    if isinstance(address, ipaddress.IPv6Address):
+        return str(ipaddress.IPv6Network((address, 64), strict=False))
+    return str(address)
+
+
+async def client_bucket(scope: Scope, trusted: TrustedProxies) -> str:
+    """The bucket a request is charged to."""
+    peer = str((scope.get("client") or ("unknown", 0))[0])
+    if not await trusted.contains(peer):
+        return bucket_key(peer) or peer
+    for name, value in scope.get("headers", []):
+        if name == b"x-real-ip":
+            key = bucket_key(value.decode("latin-1"))
+            if key:
+                return key
+    return NO_HEADER_BUCKET
+
+
+def _rate_limited_reply(request_id: Any, retry_after_s: float) -> bytes:
+    retry = max(1, int(retry_after_s + 0.999))
+    error = {"code": "rate_limited", "message": "too many tool calls from this client", "retry_after_s": retry}
+    result = {
+        "content": [{"type": "text", "text": f"rate_limited: retry after {retry} s"}],
+        "structuredContent": {"error": error},
+        "isError": True,
+    }
+    return json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result}).encode()
+
+
+async def _send_json(send: Send, status: int, payload: bytes) -> None:
+    await send({
+        "type": "http.response.start",
+        "status": status,
+        "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(payload)).encode())],
+    })
+    await send({"type": "http.response.body", "body": payload})
+
+
+_TOO_LARGE = json.dumps({"error": f"request body larger than {MAX_BODY_BYTES} bytes"}).encode()
+_SLOW_BODY = json.dumps({"error": f"request body not received within {BODY_TIMEOUT_S:g} s"}).encode()
+
+
+class RateLimitMiddleware:
+    def __init__(
+        self,
+        app: ASGIApp,
+        limiter: RateLimiter,
+        trusted: tuple[str, ...],
+        global_limiter: RateLimiter | None = None,
+    ) -> None:
+        self.app = app
+        self.limiter = limiter
+        self.global_limiter = global_limiter
+        self.trusted = TrustedProxies(trusted)
+        self._warned_no_header = False
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+
+        for name, value in scope.get("headers", []):
+            if name == b"content-length" and (not value.isdigit() or int(value) > MAX_BODY_BYTES):
+                await _send_json(send, 413, _TOO_LARGE)
+                return
+        body = bytearray()
+        try:
+            async with asyncio.timeout(BODY_TIMEOUT_S):
+                while True:
+                    message = await receive()
+                    body += message.get("body", b"")
+                    if len(body) > MAX_BODY_BYTES:
+                        await _send_json(send, 413, _TOO_LARGE)
+                        return
+                    if not message.get("more_body"):
+                        break
+        except TimeoutError:
+            await _send_json(send, 408, _SLOW_BODY)
+            return
+
+        replayed = False
+
+        async def replay() -> Message:
+            # The buffered body once, then the real channel (a disconnect, for the app to see).
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return await receive()
+
+        wait, request_id = 0.0, None
+        if self.limiter.per_min > 0:
+            try:
+                wait, request_id = await self._check(scope, bytes(body))
+            except Exception:  # the limiter must never take the service down
+                log.exception("rate limiter failed; serving unmetered")
+                wait, request_id = 0.0, None
+
+        if wait > 0:
+            await _send_json(send, 200, _rate_limited_reply(request_id, wait))
+            return
+        await self.app(scope, replay, send)
+
+    async def _check(self, scope: Scope, body: bytes) -> tuple[float, Any]:
+        try:
+            message = json.loads(body)
+        except (ValueError, RecursionError):
+            return 0.0, None  # not ours to judge; the MCP layer answers it
+        if not isinstance(message, dict) or message.get("method") != "tools/call":
+            return 0.0, None
+        bucket = await client_bucket(scope, self.trusted)
+        if bucket == NO_HEADER_BUCKET and not self._warned_no_header:
+            log.warning("a trusted proxy sent no valid X-Real-IP; such requests share one rate-limit bucket")
+            self._warned_no_header = True
+        wait = self.limiter.take(bucket)
+        if not wait and self.global_limiter is not None and self.global_limiter.per_min > 0:
+            wait = self.global_limiter.take(GLOBAL_BUCKET)
+        return wait, message.get("id")
+
+
+def git_hash() -> str:
+    return os.environ.get("HAF_AI_GIT_HASH", "").strip() or "unspecified"
+
+
+def add_routes(mcp: Any) -> None:
+    """/health (liveness only: an upstream being down does not make this container unable to
+    serve, plan Appendix C) and /version (the git hash, as the other HAF apps serve it)."""
+
+    @mcp.custom_route("/health", methods=["GET"], include_in_schema=False)
+    async def health(_request: Request) -> Response:
+        return JSONResponse({"status": "ok", "haf_ai_version": __version__, "git_hash": git_hash()})
+
+    @mcp.custom_route("/version", methods=["GET"], include_in_schema=False)
+    async def version(_request: Request) -> Response:
+        return JSONResponse(git_hash())
+
+
+def http_app(mcp: Any, settings: Settings, host: str) -> ASGIApp:
+    """The Streamable HTTP app (stateless, plain JSON, no SSE: plan Appendix C) behind the
+    rate limit. With HAF_AI_ALLOWED_HOSTS set, Host and Origin are checked against the lists
+    (the MCP spec's DNS-rebinding rule); `*` turns the check off; unset, the SDK checks them
+    only on a loopback bind."""
+    security = None
+    if settings.allowed_hosts == ("*",):
+        # The node's Caddy admits only its own site names; Host is not checked again here.
+        security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    elif settings.allowed_hosts:
+        security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=list(settings.allowed_hosts),
+            allowed_origins=list(settings.allowed_origins),
+        )
+    app = mcp.streamable_http_app(stateless_http=True, json_response=True, transport_security=security, host=host)
+    return RateLimitMiddleware(
+        app,
+        RateLimiter(settings.rate_limit_per_min),
+        settings.trusted_proxies,
+        RateLimiter(settings.global_rate_limit_per_min),
+    )

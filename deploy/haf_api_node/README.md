@@ -1,0 +1,148 @@
+# HAF AI as a haf_api_node module
+
+These are the changes that add HAF AI to the HAF API node stack (`haf_api_node`), written to
+match how the other apps are wired in. They are kept here until they are proposed to
+haf_api_node itself.
+
+`haf_ai.yaml` and `log_rotation/haf_ai.log_rotation.yaml` in this directory are new files. The
+other changes are edits to existing haf_api_node files, listed below.
+
+## 1. `compose.yml`: include the module
+
+```yaml
+include:
+  # ...
+  - haf_ai.yaml
+```
+
+## 2. HAProxy's connection limit for haf-ai
+
+`haproxy/00-global.cfg` (the default):
+
+```
+presetenv HAF_AI_SERVER_MAXCONN 16
+```
+
+`haproxy.yaml`, in the haproxy service's `environment:` beside the other `*_SERVER_MAXCONN`
+(without it a value set in `.env` never reaches HAProxy):
+
+```yaml
+      HAF_AI_SERVER_MAXCONN: "${HAF_AI_SERVER_MAXCONN:-16}"
+```
+
+`.env.example`, in the list of HAProxy caps beside `HAF_FYP_ADMIN_SERVER_MAXCONN`:
+
+```
+# HAF_AI_SERVER_MAXCONN=16
+```
+
+## 3. `haproxy/30-proxies.cfg`: frontend 7021 and its backend
+
+The backend checks `/health` over HTTP, as `haf-fyp-admin` does. It is liveness only: an
+upstream being down does not take HAF AI out of rotation.
+
+```
+frontend haf-ai-in-7021
+  bind *:7021
+  option http-server-close
+  default_backend haf-ai
+
+backend haf-ai
+  balance first
+  option httpchk
+  http-check connect
+  http-check send meth GET uri /health
+  http-check expect status 200
+  timeout queue "$API_QUEUE_TIMEOUT"
+  server-template haf-ai 1 haf-ai:8000 maxconn "$HAF_AI_SERVER_MAXCONN" check
+```
+
+## 4. `varnish/default.vcl`: a backend and a pass branch
+
+MCP requests are POSTs and must never be cached or coalesced, so the branch returns `pass`
+instead of calling `recv_cachable_post`.
+
+```vcl
+backend haf_ai {
+    .host = "haproxy";
+    .port = "7021";
+}
+
+# in vcl_recv, beside the other API branches:
+    } elseif (req.url ~ "^/haf-ai-api/") {
+        set req.url = regsub(req.url, "^/haf-ai-api/(.*)$", "/\1");
+        set req.backend_hint = haf_ai;
+        unset req.http.X-Body-Len;
+        return (pass);
+
+# in vcl_hash:
+    } else if (req.backend_hint == haf_ai) {
+        hash_data("haf-ai-api");
+```
+
+## 5. `caddy/Caddyfile.tmpl`: the public route
+
+Add the prefix to the `@rest_apis` matcher. Its handler sets `X-Real-IP {client_ip}`, which
+HAF AI's per-client rate limit reads (trusted only from HAProxy, see
+`HAF_AI_TRUSTED_PROXIES` in `haf_ai.yaml`):
+
+```
+@rest_apis {
+  path /hafah-api/* ... /haf-stats-api/* ... /haf-ai-api/*
+}
+```
+
+## 6. `log_rotation/`: the module's log settings
+
+`log_rotation/haf_ai.log_rotation.yaml` (in this directory: plain `driver: local`, as
+`sync_log_rotation.py --fix` writes it), listed in `log_rotation/compose.log_rotation.yml` in
+sorted order, just before `haf_base` (haf_api_node's CI runs `sync_log_rotation.py --check`):
+
+```yaml
+include:
+  # ...
+  - log_rotation/haf_ai.log_rotation.yaml
+  - log_rotation/haf_base.log_rotation.yaml
+```
+
+No `exposed/` file, as for haf_fyp's write API: HAF AI is reached only through Caddy, which
+sets the `X-Real-IP` its rate limit reads.
+
+## 7. `.env.example`: the profile and the haf_ai block
+
+In the profile list at the top:
+
+```
+# - haf-ai: HAF AI, a read-only MCP server for AI assistants. Not part of `apps` until its
+#   image is mirrored; set the HAF_AI_* block below.
+```
+
+The block:
+
+```
+## haf_ai. Not mirrored to registry.hive.blog yet: set the image and pin a version, a release
+## tag or a commit's short SHA (never a moving tag such as develop), e.g.
+##   HAF_AI_IMAGE=ghcr.io/hdev-core/haf_ai
+##   HAF_AI_VERSION=0a1b2c3d
+# HAF_AI_IMAGE=${HIVE_API_NODE_REGISTRY}/haf_ai
+# HAF_AI_VERSION=${HIVE_API_NODE_VERSION}
+# HAF_AI_OBSERVER=            # account whose mute lists filter results
+# HAF_AI_FRONTEND_URL=https://hive.blog
+# HAF_AI_HAF_STATS_URL=http://haproxy:7016   # with the haf-stats profile on
+# HAF_AI_RATE_LIMIT_PER_MIN=60
+# HAF_AI_ALLOWED_HOSTS=*      # a node serving several site names
+```
+
+After a change to the Caddy, Varnish or HAProxy configuration, which `up -d` does not notice:
+`docker compose restart caddy varnish haproxy`.
+
+## Not added yet
+
+- A row on `/status-api`: it lists only containers labelled `io.hive.swagger.url`, and HAF AI
+  serves no OpenAPI document. A health-agent script (`healthchecks/checks/haf_ai.sh`, port 27021)
+  can come with it; the agent relay (`haproxy/30-proxies.cfg`, 127.0.0.1:27001-27017) and
+  `exposed/haproxy.exposed.yaml` (7001-7017) would both need widening for that port.
+- The version page (`version-display`) links a commit as `<image.source>/-/commit/<revision>`,
+  a GitLab URL shape: with the image's source on GitHub that link does not resolve until the
+  app moves to GitLab.
+- Prometheus metrics.

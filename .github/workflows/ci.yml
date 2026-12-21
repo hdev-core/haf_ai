@@ -1,0 +1,122 @@
+# CI for HAF AI, with the lanes of haf_fyp's .gitlab-ci.yml (lint, test, compose-validate, build,
+# publish, release by retag).
+# GitHub hosts the repo while gitlab.syncad.com is offline; if the app moves to GitLab, the same
+# jobs map onto common-ci-configuration's templates.
+name: ci
+
+on:
+  push:
+    branches: [develop]
+    # Bare release tags (1.28.11, 1.29.0-rc2; not v1.28.11), as haf_api_node resolves them.
+    tags: ["[0-9]+.[0-9]+.[0-9]+*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.14"
+  IMAGE: ghcr.io/${{ github.repository_owner }}/haf_ai
+
+jobs:
+  python-lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install -c constraints.txt -e ".[dev]"
+      - run: ruff check src tests
+      - run: mypy
+
+  python-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install -c constraints.txt -e ".[dev]"
+      # Offline: recorded node responses through an httpx MockTransport fake node.
+      - run: pytest -v -rfEs --cov=haf_ai --cov-report=term-missing --cov-fail-under=80
+
+  hadolint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+
+  compose-validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: git clone --depth 1 https://github.com/openhive-network/haf_api_node.git "$RUNNER_TEMP/haf_api_node"
+      - run: pip install pyyaml
+      - run: bash ci/compose_validate.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/haf_api_node"
+
+  docker-build:
+    # Branches and merge requests build; a release tag only retags (the release job).
+    if: github.ref_type != 'tag'
+    needs: [python-lint, python-tests, hadolint, compose-validate]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        run: |
+          # Exactly eight characters: haf_api_node pins *_VERSION to an 8-character short SHA.
+          echo "short=${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+          echo "build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+      - name: Build
+        run: |
+          docker build \
+            --build-arg BUILD_TIME="${{ steps.meta.outputs.build_time }}" \
+            --build-arg GIT_COMMIT_SHA="${GITHUB_SHA}" \
+            --build-arg GIT_CURRENT_BRANCH="${GITHUB_REF_NAME}" \
+            --build-arg GIT_LAST_LOG_MESSAGE="$(git log -1 --format=%s)" \
+            --build-arg GIT_LAST_COMMITTER="$(git log -1 --format=%an)" \
+            --build-arg GIT_LAST_COMMIT_DATE="$(git log -1 --format=%cI)" \
+            --build-arg GIT_HASH="${{ steps.meta.outputs.short }}" \
+            --build-arg API_VERSION="${{ steps.meta.outputs.short }}" \
+            -t "${IMAGE}:${{ steps.meta.outputs.short }}" .
+      - name: Smoke test the image
+        run: |
+          # As haf_ai.yaml runs it: read-only, no capabilities.
+          docker run -d --name smoke --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges:true -p 127.0.0.1:18000:8000 "${IMAGE}:${{ steps.meta.outputs.short }}"
+          for i in $(seq 1 20); do curl -fsS http://127.0.0.1:18000/health && break; sleep 1; done
+          curl -fsS http://127.0.0.1:18000/health
+          test "$(curl -fsS http://127.0.0.1:18000/version)" = "\"${{ steps.meta.outputs.short }}\""
+          test "$(docker exec smoke id -u)" = "10001"
+          docker rm -f smoke
+      - name: Publish (develop only)
+        if: github.event_name == 'push' && github.ref_name == 'develop'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "${IMAGE}:${{ steps.meta.outputs.short }}"
+          docker tag "${IMAGE}:${{ steps.meta.outputs.short }}" "${IMAGE}:develop"
+          docker push "${IMAGE}:develop"
+
+  release:
+    # RETAG, DO NOT REBUILD (haf_fyp's rule): the release is the image develop built and
+    # tested for this commit, byte for byte. Tag only a commit develop has built.
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          short="${GITHUB_SHA::8}"
+          if ! docker pull "${IMAGE}:${short}"; then
+            echo "no ${IMAGE}:${short}: tag a commit that develop has built" >&2
+            exit 1
+          fi
+          docker tag "${IMAGE}:${short}" "${IMAGE}:${GITHUB_REF_NAME}"
+          docker push "${IMAGE}:${GITHUB_REF_NAME}"
