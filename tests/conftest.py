@@ -90,6 +90,10 @@ class FakeNode:
         self.haf_stats_down = False
         # HiveSense search: answer with this HTTP status and PostgREST error message instead.
         self.search_error: tuple[int, str] | None = None
+        # Answers to searches with from-block/to-block (None: the same as any search).
+        self.ranged_search: list[dict[str, Any]] | None = None
+        self.ranged_search_error: tuple[int, dict[str, Any]] | None = None
+        self.ranged_search_delay_s = 0.0
         # Seconds the search waits before answering (async: lets tests overlap calls).
         self.search_delay_s = 0.0
         # Per query text (q): its own delay, and queries that fail with a 500.
@@ -173,6 +177,14 @@ class FakeNode:
             if self.search_error:
                 status, message = self.search_error
                 return httpx.Response(status, json={"code": "P0001", "message": message})
+            if "from-block" in request.url.params or "to-block" in request.url.params:
+                if self.ranged_search_delay_s:
+                    await asyncio.sleep(self.ranged_search_delay_s)
+                if self.ranged_search_error:
+                    status, body = self.ranged_search_error
+                    return httpx.Response(status, json=body)
+                if self.ranged_search is not None:
+                    return httpx.Response(200, json=self.ranged_search)
             return httpx.Response(200, json=self.search)
         if path.endswith("/similar"):
             if path == f"/hivesense-api/posts/{ROOT[0]}/{ROOT[1]}/similar":
@@ -194,3 +206,11 @@ def make_server(node: FakeNode) -> Callable[..., Any]:
         return build_server(s, Upstreams(s, client))
 
     return _make
+
+
+@pytest.fixture
+def no_recent_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One HiveSense call per search: the recent-window search never runs."""
+    from haf_ai import server
+
+    monkeypatch.setattr(server, "RECENT_MIN", 0)

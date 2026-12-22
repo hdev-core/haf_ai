@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 
+import pytest
 from mcp import Client
 
 from haf_ai import upstream
@@ -109,6 +110,7 @@ async def test_similar_posts_unknown_post_is_not_found(make_server) -> None:
 # --- search_posts --------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("no_recent_pool")
 async def test_search_normalises_caches_and_applies_filters_after_the_cache(make_server, node) -> None:
     async with Client(make_server()) as client:
         first = await client.call_tool("search_posts", {"query": "  Gardening   Vegetables ", "limit": 3})
@@ -184,6 +186,7 @@ async def test_search_budget_answers_busy_when_full(make_server, node) -> None:
     assert any("budget is full" in r.structured_content["error"]["message"] for r in results if r.is_error)
 
 
+@pytest.mark.usefixtures("no_recent_pool")
 async def test_identical_concurrent_searches_share_one_upstream_call(make_server, node) -> None:
     node.search_delay_s = 0.3
     async with Client(make_server(search_slots=1)) as client:
@@ -195,6 +198,7 @@ async def test_identical_concurrent_searches_share_one_upstream_call(make_server
     assert node.calls.count("GET /hivesense-api/posts/search") == 1
 
 
+@pytest.mark.usefixtures("no_recent_pool")
 async def test_a_search_outliving_its_caller_keeps_its_slot_and_fills_the_cache(make_server, node) -> None:
     node.search_delay_s = 0.5
     srv = make_server(search_slots=1, search_timeout_s=0.1, search_queue_s=0.05)

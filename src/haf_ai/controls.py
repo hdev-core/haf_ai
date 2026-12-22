@@ -241,8 +241,17 @@ class SearchRunner:
         # The running probe: held so that the event loop's weak reference is not the only one.
         self._probe_task: asyncio.Task[None] | None = None
 
-    async def run(self, key: Any, fetch: Callable[[], Awaitable[Any]], on_result: Callable[[Any], None]) -> Any:
-        """The result of fetch() for `key`, shared with any caller already waiting on it."""
+    async def run(
+        self,
+        key: Any,
+        fetch: Callable[[], Awaitable[Any]],
+        on_result: Callable[[Any], None],
+        charged_s: Callable[[Any], float | None] | None = None,
+    ) -> Any:
+        """The result of fetch() for `key`, shared with any caller already waiting on it.
+
+        `charged_s(result)`: the seconds the breaker judges as this search's time, when fetch()
+        does more than the one search the breaker's slow limit is meant for (None: all of it)."""
         task = self._running.get(key)
         if task is None:
             client = CLIENT.get()
@@ -254,7 +263,7 @@ class SearchRunner:
             if client in self._clients:
                 raise _busy("this client already has a search running; one at a time", 10)
             # Registered before the slot is waited for: identical searches join it meanwhile.
-            task = asyncio.create_task(self._work(fetch, on_result, client))
+            task = asyncio.create_task(self._work(fetch, on_result, client, charged_s))
             self._clients.add(client)
             self._running[key] = task
             task.add_done_callback(functools.partial(self._done, key, client))
@@ -263,7 +272,13 @@ class SearchRunner:
         except TimeoutError:
             raise _busy("the search is still running; ask again shortly", 10) from None
 
-    async def _work(self, fetch: Callable[[], Awaitable[Any]], on_result: Callable[[Any], None], client: str) -> Any:
+    async def _work(
+        self,
+        fetch: Callable[[], Awaitable[Any]],
+        on_result: Callable[[Any], None],
+        client: str,
+        charged_s: Callable[[Any], float | None] | None,
+    ) -> Any:
         await self.budget.acquire()  # `busy` for every caller of this search when no slot frees up
         started = time.monotonic()
         try:
@@ -273,7 +288,9 @@ class SearchRunner:
                 self.breaker.record(client, ok=False, elapsed_s=time.monotonic() - started)
             raise
         else:
-            self.breaker.record(client, ok=True, elapsed_s=time.monotonic() - started)
+            charged = charged_s(result) if charged_s else None
+            elapsed = time.monotonic() - started if charged is None else charged
+            self.breaker.record(client, ok=True, elapsed_s=elapsed)
             on_result(result)
             return result
         finally:

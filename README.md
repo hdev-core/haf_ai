@@ -17,8 +17,8 @@ Status: Phase 0a (the pilot): seven tools.
 | `get_discussion(author, permlink, max_replies=100, reply_chars=500, exclude_low_quality=false)` | The same, from an author and permlink |
 | `get_posts(ids)` | Up to 20 posts by `author/permlink`. Up to 5 ids get 4000 characters of text each; more get 300-character snippets |
 | `get_ranked_posts(sort="trending", community=None, tag=None, limit=10, nsfw=False)` | hivemind's ranking: `trending`, `hot`, `created` or `payout`, optionally in one community (`hive-NNNNNN`) or tag |
-| `similar_posts(author, permlink, limit=10, nsfw=False)` | Posts similar in meaning to a post (HiveSense; root posts only) |
-| `search_posts(query, limit=10, community=None, min_payout=None, nsfw=False)` | Semantic search (HiveSense; root posts only; query up to 300 characters) |
+| `similar_posts(author, permlink, limit=10, nsfw=False, sort="relevance")` | Posts similar in meaning to a post (HiveSense; root posts only); `sort="recent"`: newest first |
+| `search_posts(query, limit=10, community=None, min_payout=None, nsfw=False, sort="relevance", since=None, until=None)` | Semantic search (HiveSense; root posts only; query up to 300 characters); re-ranked, see [Search ranking](#search-ranking) |
 | `node_status()` | hivemind's head block, how far HiveSense and haf_stats are behind it, and their versions |
 
 Thread replies come depth-first with `parent` and `level`. Replies hivemind grays or hides
@@ -37,6 +37,17 @@ Errors come back as tool results, `{"error": {"code", "message"}}` with `isError
 `invalid_argument`, `not_found`, `source_unavailable`, `busy` (with `retry_after_s`),
 `rate_limited` (with `retry_after_s`), `stale` and `cursor_expired`.
 
+**Search ranking.** HiveSense returns the closest texts in order, with no score, and its archive
+is mostly 2016-2019 posts. `search_posts` and `similar_posts` re-rank what it returns
+([ranking.py](src/haf_ai/ranking.py)): the rank position stays the main signal; recency (a
+one-year half-life) and reception (votes and payout, each on a capped log scale) reorder posts of
+similar rank. No account, community, tag or app is boosted. When fewer than 5 of the 40 closest
+posts are from the last year, `search_posts` also asks HiveSense for the closest posts of the
+last 90 days (its `from-block`/`to-block` filter) and mixes them in at half weight. The result
+then carries `recent_posts_searched_days`. `sort="recent"` lists the same posts newest first.
+`since`/`until` search one date range instead (HiveSense refuses ranges it finds too wide; 6
+months was refused in testing).
+
 **Search load controls.** HiveSense embeds the query on a model shared with live human search, so
 `search_posts` is limited in several ways, each answering `busy` or `rate_limited` with
 `retry_after_s`. A client is the rate limiter's: an IPv4 address or an IPv6 /64 in HTTP mode,
@@ -48,6 +59,10 @@ the one local user in stdio mode.
   turn) is held until HiveSense really finishes, even after the caller stopped waiting (`busy`,
   "still running": asking again later finds the result in the cache). HiveSense retries its
   embedding server for up to about 165 s; HAF AI gives the request 180 s at most.
+- A search with too few recent matches makes a second request (the 90-day window) in the same
+  slot, with its own 10 s timeout. Only the first request's time counts toward the 10 s slow
+  limit below; a failed second request costs only the recent posts. A node that refuses the date
+  filter is not asked again until HAF AI restarts.
 - In HTTP mode, each client may search 10 times a minute, within its 60 tool calls a minute;
   all clients together make at most 600 tool calls a minute.
 - A search that failed upstream or took over 10 s counts against the client that started it. A
