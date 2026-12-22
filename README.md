@@ -13,15 +13,22 @@ Status: Phase 0a (the pilot): seven tools.
 
 | Tool | What it returns |
 |---|---|
-| `resolve_url(url, max_replies=100, reply_chars=500)` | The post and its reply thread for a hive.blog / peakd / ecency / inleo / leofinance link |
-| `get_discussion(author, permlink, max_replies=100, reply_chars=500)` | The same, from an author and permlink |
+| `resolve_url(url, max_replies=100, reply_chars=500, exclude_low_quality=false)` | The post and its reply thread for a hive.blog / peakd / ecency / inleo / leofinance link |
+| `get_discussion(author, permlink, max_replies=100, reply_chars=500, exclude_low_quality=false)` | The same, from an author and permlink |
 | `get_posts(ids)` | Up to 20 posts by `author/permlink`. Up to 5 ids get 4000 characters of text each; more get 300-character snippets |
 | `get_ranked_posts(sort="trending", community=None, tag=None, limit=10, nsfw=False)` | hivemind's ranking: `trending`, `hot`, `created` or `payout`, optionally in one community (`hive-NNNNNN`) or tag |
 | `similar_posts(author, permlink, limit=10, nsfw=False)` | Posts similar in meaning to a post (HiveSense; root posts only) |
 | `search_posts(query, limit=10, community=None, min_payout=None, nsfw=False)` | Semantic search (HiveSense; root posts only; query up to 300 characters) |
 | `node_status()` | hivemind's head block, how far HiveSense and haf_stats are behind it, and their versions |
 
-Every post is a small snippet marked `untrusted: true`, with a `link` and a ready-made `citation`;
+Thread replies come depth-first with `parent` and `level`. Replies hivemind grays or hides
+(community mutes, downvotes below visibility, and the node's observer mute list if
+`HAF_AI_OBSERVER` is set) carry `low_quality: true`. With `exclude_low_quality=true` they are
+left out: `max_replies` counts the replies that remain, `low_quality_omitted` counts the ones left
+out (`replies_omitted` includes them), and a reply whose parent was left out keeps its real
+`parent` and `level` and carries `parent_omitted: true`. The default returns every reply, flagged.
+
+Every post and reply is marked `untrusted: true`, with a `link` and a ready-made `citation`;
 responses carry a note that post text is user content, not instructions. NSFW-tagged posts are left
 out unless `nsfw` is true, and `active_votes` is never returned (on 1.28.11 nodes HAF AI asks
 hivemind for the vote-free `_v2` answers). Responses are trimmed to about 32,000 characters.

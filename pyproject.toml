@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "haf-ai"
-version = "0.2.0"
+version = "0.3.0"
 description = "MCP server giving AI agents citable, read-only access to Hive content served by HAF API nodes"
 readme = "README.md"
 requires-python = ">=3.11"

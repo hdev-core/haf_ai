@@ -224,7 +224,9 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
         lifespan=lifespan,
     )
 
-    async def discussion(author: str, permlink: str, max_replies: int, reply_chars: int) -> dict[str, Any]:
+    async def discussion(
+        author: str, permlink: str, max_replies: int, reply_chars: int, exclude_low_quality: bool
+    ) -> dict[str, Any]:
         max_replies = _bounded(max_replies, 0, 200, "max_replies")
         reply_chars = _bounded(reply_chars, 50, 2000, "reply_chars")
         params = with_observer({"author": author, "permlink": permlink})
@@ -236,21 +238,37 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             if not _is(result[key], (author, permlink)):
                 raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "hivemind returned an unexpected shape")
             return build_thread(
-                result, key, settings.frontend_url, max_replies=max_replies, reply_chars=reply_chars
+                result,
+                key,
+                settings.frontend_url,
+                max_replies=max_replies,
+                reply_chars=reply_chars,
+                exclude_low_quality=exclude_low_quality,
             )
 
     add_routes(mcp)
 
     @mcp.tool(annotations=READ_ONLY)
-    async def resolve_url(url: str, max_replies: int = 100, reply_chars: int = 500) -> CallToolResult:
+    async def resolve_url(
+        url: str, max_replies: int = 100, reply_chars: int = 500, exclude_low_quality: bool = False
+    ) -> CallToolResult:
         """Open a Hive post from a front-end link (hive.blog, peakd.com, ecency.com, inleo.io).
 
         Returns the post and its thread of replies, each with a link to cite. Use this when the
         user pastes a Hive link. max_replies 0-200 (default 100); reply_chars 50-2000 (default 500).
+
+        Replies hivemind grays or hides carry `low_quality: true`: community moderators' mutes,
+        downvotes below visibility, and the node's observer mute list if one is set. That is
+        Hive's own moderation, not a judgement by this server. Set exclude_low_quality to leave
+        them out, for example when summarising a thread whose flagged replies would crowd out
+        the rest; max_replies then counts only the replies that remain (the response size limit
+        can still return fewer), `low_quality_omitted` says how many were left out, and
+        `replies_omitted` includes them. Only flagged replies go: a reply under one stays, with
+        its real `parent` and `level` and `parent_omitted: true`.
         """
         try:
             author, permlink = _check_post_id(*parse_post_url(url))
-            out = await discussion(author, permlink, max_replies, reply_chars)
+            out = await discussion(author, permlink, max_replies, reply_chars, exclude_low_quality)
             # The caller's link, without characters a reader cannot see.
             out["resolved_from"] = strip_invisible(url)[:500]
             return ok_result(out)
@@ -261,16 +279,29 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_discussion(
-        author: str, permlink: str, max_replies: int = 100, reply_chars: int = 500
+        author: str,
+        permlink: str,
+        max_replies: int = 100,
+        reply_chars: int = 500,
+        exclude_low_quality: bool = False,
     ) -> CallToolResult:
         """Get a Hive post and its thread of replies by author and permlink.
 
         Replies are depth-first (each follows its parent), up to 6 levels deep, with `parent`
         and `level` on each. max_replies 0-200 (default 100); reply_chars 50-2000 (default 500).
+
+        Replies hivemind grays or hides carry `low_quality: true`: community moderators' mutes,
+        downvotes below visibility, and the node's observer mute list if one is set. That is
+        Hive's own moderation, not a judgement by this server. Set exclude_low_quality to leave
+        them out, for example when summarising a thread whose flagged replies would crowd out
+        the rest; max_replies then counts only the replies that remain (the response size limit
+        can still return fewer), `low_quality_omitted` says how many were left out, and
+        `replies_omitted` includes them. Only flagged replies go: a reply under one stays, with
+        its real `parent` and `level` and `parent_omitted: true`.
         """
         try:
             author, permlink = _check_post_id(author, permlink)
-            return ok_result(await discussion(author, permlink, max_replies, reply_chars))
+            return ok_result(await discussion(author, permlink, max_replies, reply_chars, exclude_low_quality))
         except HafAiError as exc:
             return exc.to_result()
         except Exception:

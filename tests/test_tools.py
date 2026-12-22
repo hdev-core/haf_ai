@@ -130,3 +130,30 @@ async def test_hivemind_down_behind_gateway_is_source_unavailable(make_server, n
     async with Client(make_server()) as client:
         result = await client.call_tool("get_discussion", {"author": ROOT[0], "permlink": ROOT[1]})
     assert result.is_error and result.structured_content["error"]["code"] == "source_unavailable"
+
+
+async def test_exclude_low_quality_reaches_both_thread_tools(make_server) -> None:
+    url = f"https://peakd.com/@{ROOT[0]}/{ROOT[1]}"
+    async with Client(make_server()) as client:
+        plain = payload(await client.call_tool("resolve_url", {"url": url}))
+        filtered = payload(await client.call_tool("resolve_url", {"url": url, "exclude_low_quality": True}))
+        by_id = payload(await client.call_tool(
+            "get_discussion", {"author": ROOT[0], "permlink": ROOT[1], "exclude_low_quality": True, "max_replies": 2}
+        ))
+    assert any(r.get("low_quality") for r in plain["replies"]) and "low_quality_omitted" not in plain
+    assert not any(r.get("low_quality") for r in filtered["replies"])
+    assert filtered["low_quality_omitted"] > 0
+    assert by_id["replies_returned"] == 2 and by_id["low_quality_omitted"] == filtered["low_quality_omitted"]
+    assert by_id["replies"] == filtered["replies"][:2]
+    async with Client(make_server()) as client:
+        by_id_plain = payload(await client.call_tool("get_discussion", {"author": ROOT[0], "permlink": ROOT[1]}))
+    assert by_id_plain["replies"] == plain["replies"] and "low_quality_omitted" not in by_id_plain
+
+
+async def test_thread_tool_schemas_offer_exclude_low_quality_off_by_default(make_server) -> None:
+    async with Client(make_server()) as client:
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+    for name in ("resolve_url", "get_discussion"):
+        prop = tools[name].input_schema["properties"]["exclude_low_quality"]
+        assert prop["type"] == "boolean" and prop["default"] is False
+        assert "low_quality_omitted" in tools[name].description
