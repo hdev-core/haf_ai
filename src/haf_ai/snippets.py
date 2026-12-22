@@ -40,7 +40,9 @@ _TAG = re.compile(r"</?[A-Za-z][^<>]{0,1000}>")
 # Larger json_metadata is not parsed for tags.
 MAX_METADATA_CHARS = 20_000
 # Line-leading headings/quotes/rules and standalone table pipes become spaces.
-_MD_BLOCK = re.compile(r"^\s*(#{1,6}|>|-{3,})\s*|(?<=\s)\|(?=\s)", re.M)
+# [^\S\n], not \s: a \s* run starting at every line start crosses all the following blank
+# lines, so a body of newlines cost quadratic time (17,000 newlines: 5 s, blocking the loop).
+_MD_BLOCK = re.compile(r"^[^\S\n]*(#{1,6}|>|-{3,})[^\S\n]*|(?<=\s)\|(?=\s)", re.M)
 # Inline bold and code marks are removed outright. Single `*`/`_` are left alone: they appear
 # inside words and usernames.
 _MD_INLINE = re.compile(r"\*\*|__|`+")

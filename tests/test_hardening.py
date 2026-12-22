@@ -46,7 +46,16 @@ HOSTILE_BODIES = {
     "one token": "a" * 17000,
     "schemes": "http" * 4300,
     "marks": "x\u0301" * 8500,
+    # Blank lines: 5 s for 17,000 newlines before the block-marker pattern stopped at line ends.
+    "newlines": "\n" * 17000,
+    "indented blank lines": "\n " * 8500,
+    "crlf": "\r\n" * 8500,
+    "mixed blank lines": " \n\t" * 5700,
 }
+
+
+def test_block_markers_after_blank_lines_are_removed() -> None:
+    assert plain_text("one\n\n> two\n\n# three\n\n---\nfour") == "one two three four"
 
 
 @pytest.mark.parametrize("name", HOSTILE_BODIES)
