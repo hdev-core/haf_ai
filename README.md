@@ -47,8 +47,11 @@ examples are worked out in ranking.py). No account, community, tag or app is boo
 posts are from the last year, `search_posts` also asks HiveSense for the closest posts of the
 last 90 days (its `from-block`/`to-block` filter) and mixes them in at half weight. The result
 then carries `recent_posts_searched_days`. `sort="recent"` lists the same posts newest first.
-`since`/`until` search one date range instead (HiveSense refuses ranges it finds too wide; 6
-months was refused in testing).
+`since`/`until` search one date range instead, at most 92 days wide, measured up to now (an exact
+scan of the range, the same work as the 90-day window). `since` must be before now and before
+`until`; `until` alone starts 92 days before now or `until`, whichever is earlier. HiveSense is
+asked for whole UTC days, or whole hours for a range under 7 days, so nearby ranges share a cache
+entry; posts outside the caller's range are dropped.
 
 **Search load controls.** HiveSense embeds the query on a model shared with live human search, so
 `search_posts` is limited in several ways, each answering `busy` or `rate_limited` with
@@ -62,16 +65,22 @@ the one local user in stdio mode.
   "still running": asking again later finds the result in the cache). HiveSense retries its
   embedding server for up to about 165 s; HAF AI gives the request 180 s at most.
 - A search with too few recent matches makes a second request (the 90-day window) in the same
-  slot, with its own 10 s timeout. Only the first request's time counts toward the 10 s slow
-  limit below; a failed second request costs only the recent posts. A node that refuses the date
-  filter is not asked again until HAF AI restarts.
+  slot, with its own 10 s timeout, only when that much of the caller's wait is left (plus a
+  second), so it is never cut short while HiveSense still works. Only the first request's time
+  counts toward the 10 s slow limit
+  below; a failed second request costs only the recent posts. A node that refuses the date filter
+  is not asked for the window again for an hour.
 - In HTTP mode, each client may search 10 times a minute, within its 60 tool calls a minute;
-  all clients together make at most 600 tool calls a minute.
+  all clients together make at most 600 tool calls a minute. The last 20% of those are kept for
+  light clients: those whose recent rate of tool calls, refused ones included, is at most 15 a
+  minute (a count decaying over a minute; IPv6 clients per /48), whatever the per-client limit.
 - A search that failed upstream or took over 10 s counts against the client that started it. A
   query HiveSense refuses (4xx) or a busy HiveSense (429) does not count. After two such searches
   in a row (within two minutes), that client alone is paused for 60 s.
 - Search pauses for everyone only when three different clients (`HAF_AI_BREAKER_CLIENTS`, at
-  least 2) had a failed or slow search within two minutes with no good search since. Users'
+  least 2; IPv6 clients count once per /48) had a failed or slow search within two minutes with
+  no good search since. Searches started before the last pause or resume count only against
+  their own client. Users'
   searches are then refused, and only HAF AI's own probe can resume search:
   - The probe becomes due 60 s after the pause and runs with the next `search_posts` call
     (`node_status` shows `half_open` until then), at most one at a time, in a search slot.
@@ -85,16 +94,17 @@ the one local user in stdio mode.
 
 What this still allows:
 - **Clients acting together can pause search for everyone.** Three addresses with slow or failed
-  searches within two minutes are enough. One IPv6 /48, a home /56 (256 /64s) or a dual-stack
-  host is already several clients. Each pause soon after the last waits twice as long, up to
+  searches within two minutes are enough. A dual-stack host, or IPv6 addresses from more than one
+  /48, is already several clients. Each pause soon after the last waits twice as long, up to
   10 minutes, so re-pausing it as soon as it resumes gets it paused for longer and longer. The
   attacker needs searches that fail or take over 10 s; with HiveSense healthy that means loading
   it, for example through its public `/hivesense-api`, which slows human search anyway.
 - **About a dozen clients can keep both slots busy** with fresh queries while HiveSense is
   healthy (each search takes a second or so). Everyone else then gets `busy`. One slow search
   holds a slot for up to 180 s.
-- **The global limit is a shared kill switch.** About ten addresses at 60 calls a minute use up
-  the 600 a minute that all clients share; every tool call is then `rate_limited` for everyone.
+- **The global limit can still be used up.** Ten addresses at 60 calls a minute use the 480 a
+  minute busy clients may have; the reserve then serves light clients only. About ten IPv4
+  addresses or IPv6 /48s, each staying light (15 calls a minute), can use the reserve too.
 - **Many users behind one address are one client.** A hosted MCP platform calling from a few
   egress addresses, or a NAT, shares one search at a time and 10 searches a minute among all its
   users, and one of them can pause the rest for 60 s with two bad searches.

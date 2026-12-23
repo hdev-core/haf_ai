@@ -10,9 +10,10 @@ block one host is usually given.
   cannot be told apart, and serving them unmetered would let anything behind the proxy that
   drops the header skip the limit.
 Only tools/call requests are charged, search_posts also against its own stricter per-client
-limit; the bucket is also the client the search controls count (controls.CLIENT). An exhausted
-bucket answers a tool result with the
-`rate_limited` code, not an HTTP error, so the agent can read it. Every POST body is capped at
+limit; the bucket is also the client the search controls count (controls.CLIENT). The global
+limit keeps a reserve for light clients: a few busy addresses cannot use it all up for everyone
+(GLOBAL_RESERVE_SHARE, RecentCalls). An exhausted bucket answers a tool result with the `rate_limited`
+code, not an HTTP error, so the agent can read it. Every POST body is capped at
 MAX_BODY_BYTES: a tool call is a few hundred bytes.
 """
 
@@ -22,6 +23,7 @@ import asyncio
 import ipaddress
 import json
 import logging
+import math
 import os
 import socket
 import time
@@ -34,7 +36,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__
 from .config import Settings
-from .controls import CLIENT
+from .controls import CLIENT, quorum_key
 
 log = logging.getLogger("haf_ai.web")
 
@@ -48,6 +50,14 @@ RESOLVE_MISS_S = 5.0
 # How long a request body may take to arrive.
 BODY_TIMEOUT_S = 10.0
 GLOBAL_BUCKET = "*"
+# The last share of the global bucket is kept for light clients: ten addresses at the per-client
+# limit use 600 calls a minute, the whole default global limit, and would otherwise lock every
+# other client out. A client is light while its recent rate of tool calls (RecentCalls, every
+# call counted, refused ones too; IPv6 per /48) is at most LIGHT_CALLS_PER_MIN, whatever the
+# per-client limit.
+GLOBAL_RESERVE_SHARE = 0.2
+LIGHT_CALLS_PER_MIN = 15.0
+RECENT_CALLS_WINDOW_S = 60.0
 # The bucket shared by trusted-proxy requests without a valid X-Real-IP.
 NO_HEADER_BUCKET = "trusted-proxy-without-x-real-ip"
 
@@ -62,18 +72,22 @@ class RateLimiter:
         self._clock = clock
         self._buckets: dict[str, tuple[float, float]] = {}
 
-    def take(self, client: str) -> float:
-        """0 if the call may go ahead, else the seconds until it could."""
+    def _level(self, client: str, now: float) -> float:
+        tokens, last = self._buckets.get(client, (float(self.per_min), now))
+        return min(float(self.per_min), tokens + (now - last) * self.per_min / 60.0)
+
+    def take(self, client: str, reserve: float = 0.0) -> float:
+        """0 if the call may go ahead, else the seconds until it could. `reserve`: tokens the
+        call must leave in the bucket."""
         now = self._clock()
         rate = self.per_min / 60.0
-        tokens, last = self._buckets.get(client, (float(self.per_min), now))
-        tokens = min(float(self.per_min), tokens + (now - last) * rate)
-        if tokens >= 1:
+        tokens = self._level(client, now)
+        if tokens >= 1 + reserve:
             self._buckets[client] = (tokens - 1, now)
             self._prune()
             return 0.0
         self._buckets[client] = (tokens, now)
-        return (1 - tokens) / rate
+        return (1 + reserve - tokens) / rate
 
     def _prune(self) -> None:
         if len(self._buckets) <= MAX_BUCKETS:
@@ -86,6 +100,36 @@ class RateLimiter:
         if len(self._buckets) > MAX_BUCKETS:
             for key in sorted(self._buckets, key=lambda k: self._buckets[k][1])[: MAX_BUCKETS // 2]:
                 del self._buckets[key]
+
+
+class RecentCalls:
+    """Each client's recent call rate: a count that decays with a RECENT_CALLS_WINDOW_S time
+    constant, so a client calling n times a minute settles at about n. Unlike a token bucket's
+    level it does not read as idle for a client pacing itself just under its limit."""
+
+    def __init__(self, clock: Any = time.monotonic) -> None:
+        self._clock = clock
+        self._counts: dict[str, tuple[float, float]] = {}
+
+    def _decayed(self, key: str, now: float) -> float:
+        count, last = self._counts.get(key, (0.0, now))
+        return count * math.exp(-(now - last) / RECENT_CALLS_WINDOW_S)
+
+    def add(self, client: str) -> float:
+        """Count a call; returns the client's rate including it, in calls per minute."""
+        key, now = quorum_key(client), self._clock()
+        count = self._decayed(key, now) + 1.0
+        self._counts[key] = (count, now)
+        if len(self._counts) > MAX_BUCKETS:
+            self._prune(now)
+        return count * 60.0 / RECENT_CALLS_WINDOW_S
+
+    def _prune(self, now: float) -> None:
+        for key in [k for k in self._counts if self._decayed(k, now) < 1.0]:
+            del self._counts[key]
+        if len(self._counts) > MAX_BUCKETS:
+            for key in sorted(self._counts, key=lambda k: self._counts[k][1])[: MAX_BUCKETS // 2]:
+                del self._counts[key]
 
 
 class TrustedProxies:
@@ -211,6 +255,7 @@ class RateLimitMiddleware:
         self.limiter = limiter
         self.global_limiter = global_limiter
         self.search_limiter = search_limiter
+        self.recent = RecentCalls()
         self.trusted = TrustedProxies(trusted)
         self._warned_no_header = False
 
@@ -281,6 +326,7 @@ class RateLimitMiddleware:
             self._warned_no_header = True
         params = message.get("params")
         search = isinstance(params, dict) and params.get("name") == "search_posts"
+        heavy = self.recent.add(bucket) > LIGHT_CALLS_PER_MIN
         checks = [(self.limiter, bucket, "tool calls")]
         if search and self.search_limiter is not None:
             checks.append((self.search_limiter, bucket, "searches"))
@@ -288,7 +334,10 @@ class RateLimitMiddleware:
             checks.append((self.global_limiter, GLOBAL_BUCKET, "tool calls"))
         for limiter, key, what in checks:
             if limiter.per_min > 0:
-                wait = limiter.take(key)
+                reserve = 0.0
+                if limiter is self.global_limiter and heavy:
+                    reserve = limiter.per_min * GLOBAL_RESERVE_SHARE
+                wait = limiter.take(key, reserve)
                 if wait:
                     return wait, what, message.get("id"), bucket
         return 0.0, "", message.get("id"), bucket
