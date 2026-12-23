@@ -8,8 +8,10 @@ characters a human reader cannot see but a model reads.
 from __future__ import annotations
 
 import functools
+import html
 import json
 import re
+import sys
 import unicodedata
 from typing import Any, TypeGuard
 from urllib.parse import quote
@@ -33,20 +35,44 @@ _PARTIAL_TAIL = 2400
 # Text is NFKC-normalised first, so look-alikes (a full-width colon, the one-dot leader) are
 # caught as the plain characters.
 # Anchored at a token's start, so a long token is scanned once, not from each of its characters.
-_URL = re.compile(r"(?<!\S)\S*?(?:https?|ipfs|javascript)\s*(?::|\.?//)\S*", re.I)
-# Tag-like text only: "<3" and "x<5 and y>3" are prose, not markup.
-_TAG = re.compile(r"</?[A-Za-z][^<>]{0,1000}>")
+# "www." and a protocol-relative "//host" too: GFM clients link the first, and either can be a
+# link or image target.
+_URL = re.compile(r"(?<!\S)\S*?(?:(?:https?|ipfs|javascript)\s*(?::|\.?//)|www\.|//[^\s/])\S*", re.I)
+# Tag-like text only: "<3" and "x<5 and y>3" are prose, not markup. A comment opener goes too:
+# what an HTML-rendering client would hide, the model would still read.
+_TAG = re.compile(r"<!--|</?[A-Za-z][^<>]{0,1000}>")
+# Link and image syntax the patterns above left (a title in the target, nested brackets, a
+# protocol-relative target, alt text past 300 characters) is broken apart, so no client
+# renders it: "![" loses its "!", and "](", "][" and "]:" get a space.
+_IMAGE_OPEN = re.compile(r"!(?=\[)")
+_LINK_JOIN = re.compile(r"\](?=[(\[:])")
+# Backslash escapes ("https\://") are dropped before the URL pattern, as a renderer would.
+_ESCAPE = re.compile(r"\\(?=[!-/:-@\[-`{-~])")
 # Larger json_metadata is not parsed for tags.
 MAX_METADATA_CHARS = 20_000
 # Line-leading headings/quotes/rules and standalone table pipes become spaces.
 # [^\S\n], not \s: a \s* run starting at every line start crosses all the following blank
 # lines, so a body of newlines cost quadratic time (17,000 newlines: 5 s, blocking the loop).
-_MD_BLOCK = re.compile(r"^[^\S\n]*(#{1,6}|>|-{3,})[^\S\n]*|(?<=\s)\|(?=\s)", re.M)
-# Inline bold and code marks are removed outright. Single `*`/`_` are left alone: they appear
-# inside words and usernames.
-_MD_INLINE = re.compile(r"\*\*|__|`+")
+# A heading needs the space after its marks, as in CommonMark: "#hive" at a line start is a tag.
+_MD_BLOCK = re.compile(r"^[^\S\n]*(#{1,6}(?=[^\S\n]|$)|>|-{3,})[^\S\n]*|(?<=\s)\|(?=\s)", re.M)
+# Inline bold and code marks are removed outright, as whole runs of mark characters, so a run
+# like "*`*" cannot leave "**" behind. A run of single `*`/`_` stays: they appear inside words
+# and usernames.
+_MD_RUN = re.compile(r"[*_`]+")
+
+
+def _md_inline(text: str) -> str:
+    def run(match: re.Match[str]) -> str:
+        marks = match.group()
+        return "" if "`" in marks or "**" in marks or "__" in marks else marks
+
+    return _MD_RUN.sub(run, text)
+
+
 _SPACE = re.compile(r"\s+")
 TITLE_CHARS = 200
+# A text whose marks make more class ranges than this uses the pattern over every mark instead.
+MARK_RANGES_MAX = 64
 
 
 @functools.lru_cache(maxsize=65_536)
@@ -61,7 +87,8 @@ def _is_invisible(cp: int) -> bool:
         unicodedata.category(chr(cp)) in ("Cc", "Cf", "Co", "Cn", "Cs")
         or 0xFE00 <= cp <= 0xFE0F
         or 0xE0100 <= cp <= 0xE01EF
-        or cp in (0x034F, 0x115F, 0x1160, 0x3164, 0xFFA0, 0x180E, 0x2800)
+        or 0x180B <= cp <= 0x180F  # Mongolian free variation selectors and vowel separator
+        or cp in (0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFFA0, 0x2800)
     )
 
 
@@ -81,17 +108,51 @@ def strip_invisible(text: str) -> str:
     hidden = [cp for cp in present if _is_invisible(cp)]
     if hidden:
         text = text.translate(dict.fromkeys(hidden))
-    marks = [cp for cp in present.difference(hidden) if _is_mark(cp)]
-    if marks:
-        mark = "[" + "".join(re.escape(chr(cp)) for cp in marks) + "]"
+    kept = sorted(present.difference(hidden))
+    ranges = _mark_ranges(kept)
+    if len(ranges) > MARK_RANGES_MAX:
+        text = _every_mark_stack().sub(r"\1", text)
+    elif ranges:
+        mark = "[" + "".join(ranges) + "]"
         text = re.sub(f"({mark}{{2}}){mark}+", r"\1", text)
     return text
 
 
+@functools.cache
+def _every_mark_stack() -> re.Pattern[str]:
+    """The stack pattern over every mark, for texts whose marks make too many ranges of their
+    own; built on first use (about half a second), not at import."""
+    ranges = _mark_ranges(list(range(sys.maxunicode + 1)))
+    mark = "[" + "".join(ranges) + "]"
+    return re.compile(f"({mark}{{2}}){mark}+")
+
+
+def _mark_ranges(points: list[int]) -> list[str]:
+    """The marks among `points` (the sorted characters of a text) as regex class ranges. A
+    range may span characters the text does not hold, so marks with no other character of the
+    text between them are one range: a class of a thousand single marks is matched slowly."""
+    out: list[str] = []
+    run: list[int] = []
+    for cp in points + [-1]:
+        if cp >= 0 and _is_mark(cp):
+            run.append(cp)
+        elif run:
+            first, last = re.escape(chr(run[0])), re.escape(chr(run[-1]))
+            out.append(first if len(run) == 1 else f"{first}-{last}")
+            run = []
+    return out
+
+
 def _readable(text: str, cut: int | None = None) -> str:
-    """NFKC (look-alike characters to plain ones) and no invisible characters, of the first
-    `cut` characters. The normalised text is cut again: NFKC can make a character 18 (U+FDFA)."""
-    return strip_invisible(unicodedata.normalize("NFKC", text[:cut])[:cut])
+    """HTML character references decoded ("https&#58;//", "&#8203;": a renderer would decode
+    them), then NFKC (look-alike characters to plain ones) and no invisible characters, of the
+    first `cut` characters. The normalised text is cut again: NFKC can make a character 18
+    (U+FDFA)."""
+    return strip_invisible(unicodedata.normalize("NFKC", html.unescape(text[:cut]))[:cut])
+
+
+def _unlink(text: str) -> str:
+    return _LINK_JOIN.sub("] ", _IMAGE_OPEN.sub("", text))
 
 
 def precut(limit: int) -> int:
@@ -104,9 +165,9 @@ def plain_text(body: Any, limit: int | None = None) -> str:
     body that can matter for a text of that length is cleaned."""
     text = body if isinstance(body, str) else ""
     text = _readable(text, None if limit is None else precut(limit))
-    # Before the link and URL patterns: "ht**tps://x" or "java``script:" must not become a
-    # scheme only once the marks are gone.
-    text = _MD_INLINE.sub("", text)
+    # Before the link and URL patterns: "ht**tps://x", "java``script:" or "https\://" must not
+    # become a scheme only once the marks are gone.
+    text = _ESCAPE.sub("", _md_inline(text))
     text = _LINK_DEF.sub(" ", text)
     text = _IMAGE.sub(" ", text)
     text = _LINK.sub(r"\1", text)
@@ -114,7 +175,7 @@ def plain_text(body: Any, limit: int | None = None) -> str:
     text = _URL.sub(" ", text)
     text = _TAG.sub(" ", text)
     text = _MD_BLOCK.sub(" ", text)
-    return _SPACE.sub(" ", text).strip()
+    return _SPACE.sub(" ", _unlink(text)).strip()
 
 
 def truncate(text: str, limit: int) -> tuple[str, bool]:
@@ -146,12 +207,12 @@ def clean_title(title: Any) -> str | None:
     markdown-rendering client would otherwise load an image or show a link from a title)."""
     if not isinstance(title, str) or not title:
         return None
-    text = _MD_INLINE.sub("", _readable(title, TITLE_CHARS * 4))
+    text = _ESCAPE.sub("", _md_inline(_readable(title, TITLE_CHARS * 4)))
     text = _IMAGE.sub(" ", text)
     text = _LINK.sub(r"\1", text)
     text = _URL.sub(" ", text)
     text = _TAG.sub(" ", text)
-    return truncate(_SPACE.sub(" ", text).strip(), TITLE_CHARS)[0] or None
+    return truncate(_SPACE.sub(" ", _unlink(text)).strip(), TITLE_CHARS)[0] or None
 
 
 def stats_of(post: dict[str, Any]) -> dict[str, Any]:

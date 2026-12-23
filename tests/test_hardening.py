@@ -6,13 +6,14 @@ import asyncio
 import copy
 import json
 import time
+import unicodedata
 from typing import Any
 
 import httpx
 import pytest
 from mcp import Client
 
-from haf_ai import upstream, web
+from haf_ai import server, upstream, web
 from haf_ai.controls import CircuitBreaker, InFlightBudget, SearchRunner
 from haf_ai.errors import ErrorCode, HafAiError
 from haf_ai.server import build_server
@@ -25,6 +26,7 @@ from .test_tools import payload
 from .test_tools_week2 import error_code
 
 ROOT_KEY = f"{ROOT[0]}/{ROOT[1]}"
+DISCUSSION = "bridge.get_discussion"
 
 
 class Clock:
@@ -86,6 +88,23 @@ def test_cleaning_a_hostile_body_takes_linear_time(name: str) -> None:
         ("go java``script:alert(1) now", "go now"),
         ("go <**img src=x onerror=alert(1)> now", "go now"),
         ("**bold** and `code` and [**x**](https://a.example)", "bold and code and x"),
+        # A run of marks goes whole: "*`*" must not leave "**" behind.
+        ("go ht*`*tps://evil.example/x now", "go now"),
+        ("go ht_`_tps://evil.example now", "go now"),
+        ("go java*`*script:alert(1) now", "go now"),
+        ("go javascript\\:alert(1) now", "go now"),
+        ("user_name and snake_case and *one*", "user_name and snake_case and *one*"),
+        # Image and link syntax the patterns miss is broken apart; hidden schemes are decoded.
+        ('go ![x](//evil.example/a.png "t") now', 'go "t") now'),
+        ("go ![x](https&#58;//evil.example/a.png) now", "go now"),
+        ("go [x](https&colon;//evil.example) now", "go x now"),
+        ("go [x](https\\://evil.example) now", "go x now"),
+        ("see [a [b] c](d) now", "see [a [b] c] (d) now"),
+        ("go www.evil.example now", "go now"),
+        ("&lt;img src=x onerror=alert(1)&gt; hi", "hi"),
+        ("shown <!-- hidden --> too", "shown hidden --> too"),
+        ("a\u17b4\u17b5\u180b\u180c\u180d\u180fb", "ab"),
+        ("#hive is great\n# A heading", "#hive is great A heading"),
     ],
 )
 def test_plain_text_cleaning(body: str, expected: str) -> None:
@@ -156,8 +175,62 @@ def test_a_thread_cleans_at_most_its_budget_of_body_characters() -> None:
     # Bodies that clean to nothing never fill the response budget; the cleaning budget stops them.
     body = "\u200b" * 9000
     out = build_thread(flat(200, body), ROOT_KEY, "https://hive.blog", max_replies=200, reply_chars=2000)
-    assert out["replies_returned"] == CLEAN_BUDGET_CHARS // precut(2000)
+    assert CLEAN_BUDGET_CHARS // precut(2000) == out["replies_returned"] == 33
     assert out["replies_omitted"] == 200 - out["replies_returned"]
+    # Exactly the budget is still cleaned (80 replies stay inside the response budget).
+    exact = build_thread(flat(81, "\u200b" * 3750), ROOT_KEY, "https://hive.blog", max_replies=200,
+                         reply_chars=2000)
+    assert exact["replies_returned"] == 80
+
+
+def test_ascii_replies_count_a_quarter_against_the_cleaning_budget() -> None:
+    body = "![](https://images.hive.blog/a.png) " * 250  # 9,000 characters of images
+    out = build_thread(flat(40, body), ROOT_KEY, "https://hive.blog", max_replies=200, reply_chars=2000)
+    # Counted in full, the cleaning budget would stop after 33 of them.
+    assert out["replies_returned"] == 40
+
+
+async def test_cancelled_calls_do_not_run_more_cleaning_than_the_limit(make_server, node, monkeypatch) -> None:
+    import threading
+
+    lock, running, peak = threading.Lock(), [0], [0]
+    real = server.build_thread
+
+    def slow(*args: Any, **kw: Any) -> Any:
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        time.sleep(0.5)
+        with lock:
+            running[0] -= 1
+        return real(*args, **kw)
+
+    monkeypatch.setattr(server, "build_thread", slow)
+    srv = make_server()
+    args = {"author": ROOT[0], "permlink": ROOT[1]}
+    for _ in range(3):
+        calls = [asyncio.create_task(srv.call_tool("get_discussion", args)) for _ in range(server.THREADS_IN_FLIGHT)]
+        await asyncio.sleep(0.05)
+        for call in calls:
+            call.cancel()
+        await asyncio.gather(*calls, return_exceptions=True)
+    assert not (await srv.call_tool("get_discussion", args)).is_error
+    assert peak[0] <= server.THREADS_IN_FLIGHT
+    # The cancelled calls of the first round kept their slots while their cleaning ran: the later
+    # rounds never fetched a thread (each fetched one is held in memory until it is cleaned).
+    assert node.calls.count(DISCUSSION) == server.THREADS_IN_FLIGHT + 1
+
+
+def test_a_text_with_marks_in_many_ranges_uses_the_pattern_over_every_mark() -> None:
+    from haf_ai import snippets
+
+    # Marks each followed, in code point order, by a letter the text also holds: one range each.
+    marks = [cp for cp in range(0x300, 0x20000) if unicodedata.category(chr(cp)) == "Mn"
+             and unicodedata.category(chr(cp + 1)).startswith("L")][: snippets.MARK_RANGES_MAX + 1]
+    snippets._every_mark_stack.cache_clear()
+    text = "".join(chr(cp + 1) + chr(cp) * 4 for cp in marks)
+    assert snippets.strip_invisible(text) == "".join(chr(cp + 1) + chr(cp) * 2 for cp in marks)
+    assert snippets._every_mark_stack.cache_info().currsize == 1
 
 
 async def test_a_hostile_thread_does_not_stall_the_event_loop(make_server, node) -> None:
@@ -178,8 +251,12 @@ async def test_a_hostile_thread_does_not_stall_the_event_loop(make_server, node)
     ticker.cancel()
     assert not result.is_error
     # The loop kept running while the thread was cleaned: on the loop, one gap would last the
-    # whole cleaning (about 0.3 s here).
-    assert max(b - a for a, b in zip(ticks, ticks[1:], strict=False)) < 0.1
+    # whole cleaning. The worker holds the interpreter lock for each normalisation call, so the
+    # gaps are measured against the cleaning's own time, not a fixed bound.
+    started = time.perf_counter()
+    build_thread(node.discussion["result"], ROOT_KEY, "https://hive.blog", max_replies=200, reply_chars=2000)
+    alone = time.perf_counter() - started
+    assert max(b - a for a, b in zip(ticks, ticks[1:], strict=False)) < alone / 2
 
 
 def test_threads_stop_at_six_levels() -> None:
