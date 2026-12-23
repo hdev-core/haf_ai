@@ -15,6 +15,7 @@ from typing import Any
 
 import httpx
 
+from . import __version__
 from .config import Settings
 from .errors import ErrorCode, HafAiError
 from .snippets import strip_invisible
@@ -68,7 +69,7 @@ class Upstreams:
         self.settings = settings
         self._client = client or httpx.AsyncClient(
             timeout=settings.timeout_s,
-            headers={"User-Agent": "haf-ai/0.2"},
+            headers={"User-Agent": f"haf-ai/{__version__}"},
         )
         # Whether this node's hivemind serves the vote-free `_v2` bridge calls; None until tried.
         self.has_v2: bool | None = None

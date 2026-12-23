@@ -309,7 +309,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
         """Open a Hive post from a front-end link (hive.blog, peakd.com, ecency.com, inleo.io).
 
         Returns the post and its thread of replies, each with a link to cite. Use this when the
-        user pastes a Hive link. max_replies 0-200 (default 100); reply_chars 50-2000 (default 500).
+        user pastes a Hive link. A link to a reply (ending #@author/permlink) opens that reply. max_replies 0-200 (default 100); reply_chars 50-2000 (default 500).
 
         Replies hivemind grays or hides carry `low_quality: true`: community moderators' mutes,
         downvotes below visibility, and the node's observer mute list if one is set. That is

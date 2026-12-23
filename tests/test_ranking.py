@@ -61,6 +61,23 @@ def test_reception_is_capped_and_survives_junk() -> None:
     assert ranking.reception(post("a", votes=20)) < ranking.reception(post("a", votes=100))
 
 
+def test_flagged_posts_get_no_reception() -> None:
+    for flag in ("gray", "hide"):
+        flagged = post("a", votes=ranking.VOTES_CAP, payout=ranking.PAYOUT_CAP)
+        flagged["stats"][flag] = True
+        assert ranking.reception(flagged) == 0.0
+
+
+def test_the_documented_lifts() -> None:
+    old = ranking.BASE
+    assert (ranking.BASE + ranking.W_RECEPTION) / old == 1.625
+    assert (ranking.BASE + ranking.W_RECENCY + ranking.W_RECEPTION) / old == 2.5
+    # 1.625 at rank 5 passes the first match; 2.5 at rank 10 passes every closer one.
+    assert ranking.relevance(5) * 1.625 > ranking.relevance(0)
+    assert ranking.relevance(10) * 2.5 > ranking.relevance(0)
+    assert ranking.relevance(20) * 1.625 > ranking.relevance(9) and ranking.relevance(20) * 1.625 < ranking.relevance(8)
+
+
 def test_rerank_keeps_relevance_in_charge() -> None:
     # The closest match is old and unvoted; the tenth is new and very well received.
     items = [(post("old", 3000), ranking.relevance(0))]

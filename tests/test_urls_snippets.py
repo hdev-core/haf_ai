@@ -28,6 +28,18 @@ def test_parse_post_url_forms(url: str) -> None:
 
 @pytest.mark.parametrize(
     "url",
+    [
+        "https://peakd.com/hive-139531/@alice/the-post#@bob/re-alice-x",
+        "https://hive.blog/hive/@alice/the-post#@BOB/re-alice-x",
+        "https://peakd.com/@alice/the-post#%40bob/re-alice-x/",
+    ],
+)
+def test_a_reply_link_opens_the_reply(url: str) -> None:
+    assert parse_post_url(url) == ("bob", "re-alice-x")
+
+
+@pytest.mark.parametrize(
+    "url",
     ["", "https://example.com/@blocktrades/x", "https://peakd.com/trending", "https://peakd.com/@blocktrades"],
 )
 def test_parse_post_url_rejects(url: str) -> None:

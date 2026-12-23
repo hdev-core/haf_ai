@@ -10,13 +10,22 @@ and lets recency and the post's reception reorder posts of similar relevance:
 - relevance = 1 / (1 + rank / RANK_SCALE): 1.0 for the first result, 0.5 at rank RANK_SCALE.
 - recency = 0.5 ** (age_days / HALF_LIFE_DAYS).
 - reception = the mean of votes and payout, each on a log scale and capped at 1, so a very large
-  payout or vote count counts no more than a moderately well received post. Author reputation is
-  left out: it describes the account, not the post, and mostly marks new authors down.
+  payout or vote count counts no more than a moderately well received post. A post hivemind
+  grays or hides (muted, or downvoted below visibility) gets none: its votes may be mostly
+  downvotes. Author reputation is left out: it describes the account, not the post, and mostly
+  marks new authors down.
 
-Every input is a field of the post itself (created, stats.total_votes, payout). No account,
-community, tag or app is boosted or listed anywhere here. Gaming is bounded: a post at both caps
-scores (BASE + W_RECEPTION) / BASE = 1.6 times an unvoted one of the same age, which lifts it
-about six places among posts of equal age, never past a much closer match.
+Every input is a field of the post itself (created, stats, payout). No account, community, tag or
+app is boosted or listed anywhere here. The lift is bounded but not small:
+- Reception alone: a post at both caps scores (BASE + W_RECEPTION) / BASE = 1.625 times an
+  unvoted one of the same age (old posts; less for new ones).
+- Recency and reception together: a new post at both caps scores (BASE + W_RECENCY +
+  W_RECEPTION) / BASE = 2.5 times an old unvoted one.
+A lift L passes every post whose relevance is under L times the post's own, and relevance falls
+slowly down the list. With 1.625, a post at rank 5 can pass the first match, one at rank 20 the
+posts from rank 9 on, one at rank 39 those from rank 21 on; with 2.5, a post at rank 10 can pass
+every closer match and one at rank 39 those from rank 10 on (both only against old, unvoted
+posts). So votes and payout reorder the top of the list, within the 40 closest texts.
 """
 
 from __future__ import annotations
@@ -25,7 +34,7 @@ import math
 from datetime import UTC, datetime
 from typing import Any
 
-from .snippets import stats_of
+from .snippets import is_low_quality, stats_of
 
 RANK_SCALE = 10.0
 HALF_LIFE_DAYS = 365.0
@@ -73,6 +82,8 @@ def _log_share(value: float, cap: float) -> float:
 
 
 def reception(post: dict[str, Any]) -> float:
+    if is_low_quality(post):
+        return 0.0
     votes = _log_share(_number(stats_of(post).get("total_votes")), VOTES_CAP)
     payout = _log_share(_number(post.get("payout")), PAYOUT_CAP)
     return (votes + payout) / 2

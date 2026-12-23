@@ -13,7 +13,7 @@ Status: Phase 0a (the pilot): seven tools.
 
 | Tool | What it returns |
 |---|---|
-| `resolve_url(url, max_replies=100, reply_chars=500, exclude_low_quality=false)` | The post and its reply thread for a hive.blog / peakd / ecency / inleo / leofinance link |
+| `resolve_url(url, max_replies=100, reply_chars=500, exclude_low_quality=false)` | The post and its reply thread for a hive.blog / peakd / ecency / inleo / leofinance link; a reply link (`#@author/permlink`) opens that reply |
 | `get_discussion(author, permlink, max_replies=100, reply_chars=500, exclude_low_quality=false)` | The same, from an author and permlink |
 | `get_posts(ids)` | Up to 20 posts by `author/permlink`. Up to 5 ids get 4000 characters of text each; more get 300-character snippets |
 | `get_ranked_posts(sort="trending", community=None, tag=None, limit=10, nsfw=False)` | hivemind's ranking: `trending`, `hot`, `created` or `payout`, optionally in one community (`hive-NNNNNN`) or tag |
@@ -40,8 +40,10 @@ Errors come back as tool results, `{"error": {"code", "message"}}` with `isError
 **Search ranking.** HiveSense returns the closest texts in order, with no score, and its archive
 is mostly 2016-2019 posts. `search_posts` and `similar_posts` re-rank what it returns
 ([ranking.py](src/haf_ai/ranking.py)): the rank position stays the main signal; recency (a
-one-year half-life) and reception (votes and payout, each on a capped log scale) reorder posts of
-similar rank. No account, community, tag or app is boosted. When fewer than 5 of the 40 closest
+one-year half-life) and reception (votes and payout, each on a capped log scale; none for posts
+hivemind grays or hides) reorder posts of similar rank: together they can lift a post up to 2.5
+times, so a new, well received post at rank 10 can lead an old, unvoted closest match (the
+bounds are worked out in ranking.py). No account, community, tag or app is boosted. When fewer than 5 of the 40 closest
 posts are from the last year, `search_posts` also asks HiveSense for the closest posts of the
 last 90 days (its `from-block`/`to-block` filter) and mixes them in at half weight. The result
 then carries `recent_posts_searched_days`. `sort="recent"` lists the same posts newest first.
