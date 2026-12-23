@@ -136,7 +136,7 @@ Unset and empty both mean the default. An upstream is switched off with `off`.
 | `HAF_AI_OBSERVER` | empty (the account whose mute lists filter results) |
 | `HAF_AI_TIMEOUT_S` / `HAF_AI_SEARCH_TIMEOUT_S` | `15` / `15` |
 | `HAF_AI_SEARCH_SLOTS` / `HAF_AI_SEARCH_QUEUE_S` | `2` / `2` (searches in flight; seconds a search waits for a slot) |
-| `HAF_AI_CACHE_TTL_S` / `HAF_AI_CACHE_MAX_ENTRIES` | `600` / `1000` |
+| `HAF_AI_CACHE_TTL_S` / `HAF_AI_CACHE_MAX_ENTRIES` | `600` / `200` |
 | `HAF_AI_RATE_LIMIT_PER_MIN` | `60` tool calls per client (an IPv6 client: per /64) per minute in HTTP mode (`0`: no limit). Request bodies over 64 KiB are refused (413) |
 | `HAF_AI_TRUSTED_PROXIES` | empty (addresses, CIDR ranges or host names whose `X-Real-IP` names the client; their requests without a valid header share one bucket) |
 | `HAF_AI_ALLOWED_HOSTS` / `HAF_AI_ALLOWED_ORIGINS` | empty (Host and Origin values `/mcp` accepts; empty checks them only on a loopback bind; `*` turns the check off) |

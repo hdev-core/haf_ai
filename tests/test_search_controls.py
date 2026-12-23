@@ -751,3 +751,10 @@ async def test_the_runner_charges_a_search_to_the_epoch_it_started_in() -> None:
     breaker.record("y", ok=False, elapsed_s=1)
     # x's failure began before the breaker changed: only y counts, one client is no quorum.
     assert breaker.state == "closed"
+
+
+def test_the_cache_holds_200_results_by_default(monkeypatch) -> None:
+    from haf_ai.config import Settings
+
+    monkeypatch.delenv("HAF_AI_CACHE_MAX_ENTRIES", raising=False)
+    assert Settings.from_env().cache_max_entries == 200
