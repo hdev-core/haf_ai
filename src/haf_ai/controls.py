@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import ipaddress
 import logging
 import time
 from collections import OrderedDict
@@ -30,6 +31,20 @@ CLIENT: ContextVar[str] = ContextVar("haf_ai_client", default="local")
 MAX_CLIENTS = 50_000
 # Seconds before a probe that found no free slot (or was cancelled) is tried again.
 PROBE_RETRY_S = 5.0
+# The breaker counts IPv6 clients per /48 towards opening for everyone: one site is usually given
+# a /48, which holds 65,536 of the rate limiter's /64 buckets.
+QUORUM_IPV6_PREFIX = 48
+
+
+def quorum_key(client: str) -> str:
+    """The identity a client counts as towards opening the breaker for everyone."""
+    try:
+        network = ipaddress.ip_network(client, strict=False)
+    except ValueError:
+        return client
+    if network.version == 6 and network.prefixlen > QUORUM_IPV6_PREFIX:
+        return str(network.supernet(new_prefix=QUORUM_IPV6_PREFIX))
+    return client
 
 
 class TTLCache:
@@ -76,11 +91,13 @@ class CircuitBreaker:
       alone for `client_pause_s`.
     - The breaker opens for everyone when `trip_clients` (2 or more) distinct clients had a bad
       search within `window_s` with no good one since. A single client, the one local stdio user,
-      or the shared bucket of headerless proxy requests cannot open it on its own.
+      or the shared bucket of headerless proxy requests cannot open it on its own; IPv6 clients
+      count once per /48 (quorum_key).
     - Once open, only HAF AI's own probe search (SearchRunner) closes it. A probe is due `wait`
       seconds after opening, and starts with the next search call. A bad probe doubles the wait,
       up to `max_reset_s`. Users' searches are refused while it is open, and outcomes of searches
-      started before it opened change nothing, so users' slow queries cannot keep it shut.
+      started before it last opened or closed count only against their own client, so users'
+      slow queries cannot keep it shut or reopen it as soon as it closes.
     - The wait outlives a close: reopening within `max_reset_s` of the last close doubles it
       again, so clients that reopen it as soon as it closes meet ever longer pauses. After
       `max_reset_s` closed it is back to `reset_s`.
@@ -115,6 +132,8 @@ class CircuitBreaker:
         self._wait = reset_s
         self._closed_at: float | None = None
         self._probing = False
+        # Bumped whenever the breaker opens or closes: a search records the epoch it started in.
+        self.epoch = 0
 
     @property
     def state(self) -> str:
@@ -135,28 +154,33 @@ class CircuitBreaker:
         if until is not None:
             raise _busy("search is paused for this client after its slow or failed searches", until - now)
 
-    def record(self, client: str, *, ok: bool, elapsed_s: float) -> None:
-        """A user search's upstream outcome; `ok` is False only for the upstream failing."""
+    def record(self, client: str, *, ok: bool, elapsed_s: float, epoch: int | None = None) -> None:
+        """A user search's upstream outcome; `ok` is False only for the upstream failing.
+        `epoch`: self.epoch when the search started (None: now)."""
         now = self._clock()
+        current = epoch is None or epoch == self.epoch
         if ok and elapsed_s <= self.slow_s:
             self._strikes.put(client, 0)
-            self._failing.clear()
+            if current:
+                self._failing.clear()
             return
         strikes = (self._strikes.get(client) or 0) + 1
         if strikes >= self.client_trip_after:
             self._paused.put(client, now + self._paused.ttl_s)
             strikes = 0
         self._strikes.put(client, strikes)
-        if self._open:
+        if self._open or not current:
             return
-        self._failing[client] = now
-        self._failing.move_to_end(client)  # oldest first, so the window prune can stop early
+        voter = quorum_key(client)
+        self._failing[voter] = now
+        self._failing.move_to_end(voter)  # oldest first, so the window prune can stop early
         while self._failing and now - next(iter(self._failing.values())) > self.window_s:
             self._failing.popitem(last=False)
         if len(self._failing) >= self.trip_clients:
             recent = self._closed_at is not None and now - self._closed_at < self.max_reset_s
             self._wait = min(self._wait * 2, self.max_reset_s) if recent else self.reset_s
             self._open, self._probe_at = True, now + self._wait
+            self.epoch += 1
             self._failing.clear()
             log.warning("search breaker open for %.0f s: %d clients had slow or failed searches", self._wait,
                         self.trip_clients)
@@ -174,6 +198,7 @@ class CircuitBreaker:
         if verdict == "ok" and elapsed_s <= self.slow_s:
             log.warning("search breaker closed: the probe search answered in %.1f s", elapsed_s)
             self._open, self._closed_at = False, now
+            self.epoch += 1
         elif verdict == "soon":
             self._probe_at = now + PROBE_RETRY_S
         elif verdict == "later":
@@ -280,17 +305,17 @@ class SearchRunner:
         charged_s: Callable[[Any], float | None] | None,
     ) -> Any:
         await self.budget.acquire()  # `busy` for every caller of this search when no slot frees up
-        started = time.monotonic()
+        started, epoch = time.monotonic(), self.breaker.epoch
         try:
             result = await fetch()
         except HafAiError as exc:
             if exc.code is ErrorCode.SOURCE_UNAVAILABLE:
-                self.breaker.record(client, ok=False, elapsed_s=time.monotonic() - started)
+                self.breaker.record(client, ok=False, elapsed_s=time.monotonic() - started, epoch=epoch)
             raise
         else:
             charged = charged_s(result) if charged_s else None
             elapsed = time.monotonic() - started if charged is None else charged
-            self.breaker.record(client, ok=True, elapsed_s=elapsed)
+            self.breaker.record(client, ok=True, elapsed_s=elapsed, epoch=epoch)
             on_result(result)
             return result
         finally:
