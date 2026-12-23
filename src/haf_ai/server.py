@@ -21,7 +21,7 @@ from .config import Settings
 from .controls import CircuitBreaker, InFlightBudget, SearchRunner, TTLCache
 from .errors import ErrorCode, HafAiError, ok_result
 from .ids import ACCOUNT_RE, COMMUNITY_RE, PERMLINK_RE, TAG_RE
-from .snippets import is_nsfw, is_usable, slim_post, snippet, strip_invisible
+from .snippets import is_nsfw, is_usable, post_link, slim_post, snippet, strip_invisible
 from .threads import RESPONSE_BUDGET_CHARS, build_thread
 from .upstream import Upstreams
 from .urls import parse_post_url
@@ -93,7 +93,10 @@ THREADS_IN_FLIGHT = 4
 
 
 def _check_post_id(author: str, permlink: str) -> tuple[str, str]:
-    author, permlink = (author or "").strip().lstrip("@").lower(), (permlink or "").strip()
+    author, permlink = (author or "").strip().lstrip("@"), (permlink or "").strip()
+    if not author.isascii():  # "\u212a".lower() is "k": a look-alike must not become a name
+        raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"not a Hive account name: {author!r}")
+    author = author.lower()
     if not ACCOUNT_RE.match(author):
         raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"not a Hive account name: {author!r}")
     if not PERMLINK_RE.match(permlink):
@@ -279,8 +282,16 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
     )
 
     async def discussion(
-        author: str, permlink: str, max_replies: int, reply_chars: int, exclude_low_quality: bool
+        author: str,
+        permlink: str,
+        max_replies: int,
+        reply_chars: int,
+        exclude_low_quality: bool,
+        reply: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
+        """The thread of author/permlink; with `reply`, opened at that reply when the thread holds
+        it (one fetch either way), with `thread_post` pointing back to the linked post, else at
+        the linked post with `reply_not_in_thread`."""
         max_replies = _bounded(max_replies, 0, 200, "max_replies")
         reply_chars = _bounded(reply_chars, 50, 2000, "reply_chars")
         params = with_observer({"author": author, "permlink": permlink})
@@ -291,7 +302,16 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
                 raise HafAiError(ErrorCode.NOT_FOUND, f"no post {key}")
             if not _is(result[key], (author, permlink)):
                 raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "hivemind returned an unexpected shape")
-            return build_thread(
+            extra: dict[str, Any] = {}
+            if reply is not None and reply != (author, permlink):
+                reply_key = _key(reply)
+                if reply_key in result and _is(result[reply_key], reply):
+                    extra["thread_post"] = {"author": author, "permlink": permlink,
+                                            "link": post_link(settings.frontend_url, author, permlink)}
+                    key = reply_key
+                else:
+                    extra["reply_not_in_thread"] = f"@{reply_key}"
+            out = build_thread(
                 result,
                 key,
                 settings.frontend_url,
@@ -299,6 +319,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
                 reply_chars=reply_chars,
                 exclude_low_quality=exclude_low_quality,
             )
+            return {**out, **extra}
 
     add_routes(mcp)
 
@@ -309,7 +330,11 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
         """Open a Hive post from a front-end link (hive.blog, peakd.com, ecency.com, inleo.io).
 
         Returns the post and its thread of replies, each with a link to cite. Use this when the
-        user pastes a Hive link. A link to a reply (ending #@author/permlink) opens that reply. max_replies 0-200 (default 100); reply_chars 50-2000 (default 500).
+        user pastes a Hive link. max_replies 0-200 (default 100); reply_chars 50-2000 (default
+        500). A link to a reply (the post's link ending #@author/permlink) opens that reply and
+        the replies under it, with `thread_post` linking back to the post; when the post's
+        thread does not hold that reply, the post opens instead and `reply_not_in_thread` names
+        the reply.
 
         Replies hivemind grays or hides carry `low_quality: true`: community moderators' mutes,
         downvotes below visibility, and the node's observer mute list if one is set. That is
@@ -321,8 +346,10 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
         its real `parent` and `level` and `parent_omitted: true`.
         """
         try:
-            author, permlink = _check_post_id(*parse_post_url(url))
-            out = await discussion(author, permlink, max_replies, reply_chars, exclude_low_quality)
+            path, named = parse_post_url(url)
+            author, permlink = _check_post_id(*path)
+            reply = _check_post_id(*named) if named else None
+            out = await discussion(author, permlink, max_replies, reply_chars, exclude_low_quality, reply)
             # The caller's link, without characters a reader cannot see.
             out["resolved_from"] = strip_invisible(url)[:500]
             return ok_result(out)

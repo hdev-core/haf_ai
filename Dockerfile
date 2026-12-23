@@ -17,7 +17,7 @@ RUN pip install --no-cache-dir -r constraints.txt \
  && groupadd --system --gid 10001 haf_ai \
  && useradd --system --uid 10001 --gid 10001 --home-dir /nonexistent --no-create-home \
       --shell /usr/sbin/nologin haf_ai
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 RUN pip install --no-cache-dir --no-deps . \
  && chmod -R u=rwX,go=rX /app

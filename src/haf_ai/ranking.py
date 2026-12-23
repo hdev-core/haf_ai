@@ -11,21 +11,25 @@ and lets recency and the post's reception reorder posts of similar relevance:
 - recency = 0.5 ** (age_days / HALF_LIFE_DAYS).
 - reception = the mean of votes and payout, each on a log scale and capped at 1, so a very large
   payout or vote count counts no more than a moderately well received post. A post hivemind
-  grays or hides (muted, or downvoted below visibility) gets none: its votes may be mostly
-  downvotes. Author reputation is left out: it describes the account, not the post, and mostly
-  marks new authors down.
+  grays or hides gets none: hivemind sets those flags for a post downvoted below visibility,
+  one muted by its community or on the node's observer mute list, and one whose author's
+  reputation is far below zero. Reputation counts only through that flag: otherwise it
+  describes the account, not the post, and mostly marks new authors down.
 
-Every input is a field of the post itself (created, stats, payout). No account, community, tag or
-app is boosted or listed anywhere here. The lift is bounded but not small:
+Every input is a field of the post as hivemind serves it (created, stats, payout), the flags
+being hivemind's moderation. No account, community, tag or app is boosted or listed anywhere
+here. The lift is bounded but not small:
 - Reception alone: a post at both caps scores (BASE + W_RECEPTION) / BASE = 1.625 times an
   unvoted one of the same age (old posts; less for new ones).
 - Recency and reception together: a new post at both caps scores (BASE + W_RECENCY +
   W_RECEPTION) / BASE = 2.5 times an old unvoted one.
 A lift L passes every post whose relevance is under L times the post's own, and relevance falls
-slowly down the list. With 1.625, a post at rank 5 can pass the first match, one at rank 20 the
-posts from rank 9 on, one at rank 39 those from rank 21 on; with 2.5, a post at rank 10 can pass
-every closer match and one at rank 39 those from rank 10 on (both only against old, unvoted
-posts). So votes and payout reorder the top of the list, within the 40 closest texts.
+slowly down the list. Examples, not limits: with 1.625, a post at rank 5 passes the first
+match, one at rank 20 the posts from rank 9 on, one at rank 39 those from rank 21 on; with 2.5,
+a post at rank 10 passes every closer match and one at rank 39 those from rank 10 on (both only
+against old, unvoted posts; the first match can be passed from up to rank 6 and rank 14). So
+votes and payout reorder the top of the list. search_posts' recent-window posts (merge_pools)
+are ranked on their own list at a lower weight, and a new, well received one can still lead.
 """
 
 from __future__ import annotations

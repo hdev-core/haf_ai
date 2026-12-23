@@ -23,7 +23,7 @@ from .conftest import load
     ],
 )
 def test_parse_post_url_forms(url: str) -> None:
-    assert parse_post_url(url) == ("blocktrades", "some-post")
+    assert parse_post_url(url) == (("blocktrades", "some-post"), None)
 
 
 @pytest.mark.parametrize(
@@ -32,10 +32,23 @@ def test_parse_post_url_forms(url: str) -> None:
         "https://peakd.com/hive-139531/@alice/the-post#@bob/re-alice-x",
         "https://hive.blog/hive/@alice/the-post#@BOB/re-alice-x",
         "https://peakd.com/@alice/the-post#%40bob/re-alice-x/",
+        "https://inleo.io/threads/view/alice/the-post#@bob/re-alice-x",
     ],
 )
-def test_a_reply_link_opens_the_reply(url: str) -> None:
-    assert parse_post_url(url) == ("bob", "re-alice-x")
+def test_a_reply_link_names_the_reply(url: str) -> None:
+    assert parse_post_url(url) == (("alice", "the-post"), ("bob", "re-alice-x"))
+
+
+@pytest.mark.parametrize(
+    "fragment", ["#@bob/x/y", "#@bob", "#comments", "#xx@bob/re-x", "#@bob/re-x?foo=1", "#@\u212aelvin/x"],
+)
+def test_other_fragments_name_no_reply(fragment: str) -> None:
+    assert parse_post_url(f"https://hive.blog/@alice/the-post{fragment}") == (("alice", "the-post"), None)
+
+
+def test_a_look_alike_letter_is_not_a_name() -> None:
+    with pytest.raises(HafAiError):
+        parse_post_url("https://hive.blog/@\u212aelvin/the-post")  # the Kelvin sign lowercases to k
 
 
 @pytest.mark.parametrize(
