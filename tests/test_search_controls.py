@@ -15,7 +15,7 @@ from haf_ai import server, web
 from haf_ai.controls import PROBE_RETRY_S, CircuitBreaker, InFlightBudget, SearchRunner
 from haf_ai.errors import ErrorCode, HafAiError
 
-from .conftest import FakeNode, as_client
+from .conftest import ROOT, FakeNode, as_client
 from .test_tools import payload
 from .test_tools_week2 import error_code
 from .test_web import HEADERS, make_client
@@ -610,6 +610,22 @@ def test_search_has_its_own_per_client_limit() -> None:
     assert [code_of(r) for r in a] == ["ok", "ok", "rate_limited"]
     assert "too many searches" in a[2]["result"]["structuredContent"]["error"]["message"]
     assert code_of(other_tool) == "ok" and code_of(b) == "ok"
+
+
+def test_similar_posts_counts_as_a_search() -> None:
+    similar = {"name": "similar_posts", "arguments": {"author": ROOT[0], "permlink": ROOT[1]}}
+    with make_client(FakeNode(), **PROXY, search_rate_limit_per_min=2) as client:
+        first = search(client, 1, "a", {"X-Real-IP": "198.51.100.1"})
+        replies = [
+            client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": similar},
+                headers={**HEADERS, "X-Real-IP": "198.51.100.1"},
+            ).json()
+            for i in (2, 3)
+        ]
+    assert [code_of(r) for r in (first, *replies)] == ["ok", "ok", "rate_limited"]
+    assert "too many searches" in replies[1]["result"]["structuredContent"]["error"]["message"]
 
 
 def test_searches_refused_per_client_do_not_spend_the_global_limit() -> None:

@@ -61,8 +61,9 @@ class Settings:
     # Tool calls per minute from all clients together (HTTP mode; 0: no global limit). A client
     # with many addresses (an IPv6 /48 holds 65,536 /64 buckets) still meets this one.
     global_rate_limit_per_min: int = 0
-    # search_posts calls per minute per client (HTTP mode; 0: none beyond rate_limit_per_min):
-    # each uncached search costs an embedding on the model HiveSense shares with live search.
+    # search_posts and similar_posts calls together per minute per client (HTTP mode; 0: none
+    # beyond rate_limit_per_min): each uncached search costs an embedding on the model HiveSense
+    # shares with live search, and both a vector search on its database (web.SEARCH_TOOLS).
     search_rate_limit_per_min: int = 0
     # Distinct clients whose searches must fail or be slow before search pauses for everyone;
     # fewer only pause the clients concerned (controls.CircuitBreaker). At least 2.
