@@ -17,7 +17,7 @@ from haf_ai import server, upstream, web
 from haf_ai.controls import CircuitBreaker, InFlightBudget, SearchRunner
 from haf_ai.errors import ErrorCode, HafAiError
 from haf_ai.server import build_server
-from haf_ai.snippets import clean_title, plain_text, precut, slim_post, snippet
+from haf_ai.snippets import clean_title, cut_text, plain_text, precut, slim_post, snippet
 from haf_ai.threads import CLEAN_BUDGET_CHARS, MAX_DEPTH, build_thread
 from haf_ai.upstream import Upstreams
 
@@ -126,6 +126,37 @@ def test_a_long_body_is_truncated_even_when_its_text_is_short() -> None:
     post = {"author": "alice", "permlink": "p", "body": "![x](https://i.example/" + "a" * 3000 + ") real text"}
     out = snippet(post, "https://hive.blog", text_chars=300)
     assert out["text_truncated"]
+
+
+def test_nfkc_growth_past_the_cleaned_start_marks_the_text_truncated() -> None:
+    # Shorter than precut(300), but NFKC makes each ligature three letters: the cleaned start
+    # ends inside the URL, so the text is short although the post goes on (" tail words").
+    body = "Hi https://a.example/" + "\ufb03" * 2000 + " tail words"
+    assert len(body) < precut(300)
+    assert cut_text(body, 300) == ("Hi", True)
+    post = {"author": "alice", "permlink": "p", "body": body}
+    assert snippet(post, "https://hive.blog", text_chars=300)["text_truncated"]
+    thread = flat(1, body)
+    reply = build_thread(thread, ROOT_KEY, "https://hive.blog", max_replies=1, reply_chars=300)["replies"][0]
+    assert reply["text_truncated"]
+    # A body cleaned whole is not marked, ligatures or not.
+    assert cut_text("Hi \ufb03 end", 300) == ("Hi ffi end", False)
+
+
+async def test_get_posts_cleans_on_the_cleaner_workers(make_server, node, monkeypatch) -> None:
+    import threading
+
+    names: list[str] = []
+    real = server.snippet
+
+    def recording(*args: Any, **kw: Any) -> Any:
+        names.append(threading.current_thread().name)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(server, "snippet", recording)
+    result = await make_server().call_tool("get_posts", {"ids": [f"{ROOT[0]}/{ROOT[1]}"]})
+    assert not result.is_error
+    assert names and all(name.startswith("haf-ai-clean") for name in names)
 
 
 def test_nested_metadata_within_the_size_cap_is_ignored() -> None:

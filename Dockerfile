@@ -19,7 +19,10 @@ RUN pip install --no-cache-dir -r constraints.txt \
       --shell /usr/sbin/nologin haf_ai
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
-RUN pip install --no-cache-dir --no-deps . \
+# setuptools pinned (no build isolation, which would fetch the newest one), removed once built.
+RUN pip install --no-cache-dir setuptools==84.2.1 \
+ && pip install --no-cache-dir --no-deps --no-build-isolation . \
+ && pip uninstall --yes setuptools \
  && chmod -R u=rwX,go=rX /app
 
 # Per-build values come last, so a new commit rebuilds only the layers below.

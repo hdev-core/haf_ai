@@ -9,7 +9,7 @@ import logging
 import math
 import secrets
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -296,6 +296,14 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
     # Its own workers, not the default pool the resolver (web.py) also uses.
     cleaner = ThreadPoolExecutor(max_workers=THREADS_IN_FLIGHT, thread_name_prefix="haf-ai-clean")
 
+    def hand_to_cleaner(job: Callable[[], Any]) -> asyncio.Future[Any]:
+        """Start `job` on the cleaner workers; the caller's threads_in_flight slot is released
+        when the worker is done. A worker cannot be stopped: a cancelled call keeps its slot
+        until then, so cancelled calls cannot pile up more cleaning than THREADS_IN_FLIGHT."""
+        work = asyncio.get_running_loop().run_in_executor(cleaner, job)
+        work.add_done_callback(lambda _: threads_in_flight.release())
+        return work
+
     async def probe() -> None:
         _cacheable(await up.hivesense_get(  # the answer must have the shape users' searches need
             "/posts/search",
@@ -362,8 +370,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             # the event loop would stall every other request (/health included). The thread still
             # holds the interpreter lock for each normalisation call (about 20 ms on a hostile
             # reply), so with every worker busy the loop is slowed, not stopped.
-            work = asyncio.get_running_loop().run_in_executor(
-                cleaner,
+            work = hand_to_cleaner(
                 functools.partial(
                     build_thread,
                     result,
@@ -372,11 +379,8 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
                     max_replies=max_replies,
                     reply_chars=reply_chars,
                     exclude_low_quality=exclude_low_quality,
-                ),
+                )
             )
-            # A worker cannot be stopped: a cancelled call keeps its slot until the worker is done,
-            # so cancelled calls cannot pile up more cleaning than THREADS_IN_FLIGHT.
-            work.add_done_callback(lambda _: threads_in_flight.release())
             handed_off = True
             return {**await asyncio.shield(work), **extra}
         finally:
@@ -507,16 +511,27 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             except* HafAiError as group:
                 raise group.exceptions[0] from None
 
-            posts = []
-            for pid in parsed:
-                if pid in found:
-                    source = sources[_key(pid)]
-                    # HiveSense cut the body at chars + 200: markup removal can leave the text
-                    # shorter than `chars` although the post goes on.
-                    cut = source == "hivesense" and len(found[pid]["body"]) >= chars + 200
-                    item = snippet(found[pid], settings.frontend_url, text_chars=chars, body_cut=cut)
-                    item["source"] = source
-                    posts.append(item)
+            def clean() -> list[dict[str, Any]]:
+                posts = []
+                for pid in parsed:
+                    if pid in found:
+                        source = sources[_key(pid)]
+                        # HiveSense cut the body at chars + 200: markup removal can leave the
+                        # text shorter than `chars` although the post goes on.
+                        cut = source == "hivesense" and len(found[pid]["body"]) >= chars + 200
+                        item = snippet(found[pid], settings.frontend_url, text_chars=chars, body_cut=cut)
+                        item["source"] = source
+                        posts.append(item)
+                return posts
+
+            # On the cleaner workers, as threads are: 20 hostile bodies would stall the loop.
+            await threads_in_flight.acquire()
+            try:
+                work = hand_to_cleaner(clean)
+            except BaseException:
+                threads_in_flight.release()
+                raise
+            posts = await asyncio.shield(work)
             return ok_result({
                 "posts": posts,
                 "not_found": sorted(not_found),

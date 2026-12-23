@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .snippets import citation, is_low_quality, is_usable, plain_text, post_link, precut, snippet, stats_of, truncate
+from .snippets import citation, cut_text, is_low_quality, is_usable, post_link, precut, snippet, stats_of
 
 # About 8k tokens, measured on the serialised response (plan Appendix B).
 RESPONSE_BUDGET_CHARS = 32_000
@@ -24,8 +24,7 @@ def _reply(
     post: dict[str, Any], frontend_url: str, level: int, parent: str, chars: int, parent_omitted: bool = False
 ) -> dict[str, Any]:
     body = post["body"]
-    text, truncated = truncate(plain_text(body, chars), chars)
-    truncated = truncated or len(body) > precut(chars)
+    text, truncated = cut_text(body, chars)
     stats = stats_of(post)
     out: dict[str, Any] = {
         "author": post["author"],

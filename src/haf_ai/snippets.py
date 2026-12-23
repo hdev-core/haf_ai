@@ -143,12 +143,17 @@ def _mark_ranges(points: list[int]) -> list[str]:
     return out
 
 
-def _readable(text: str, cut: int | None = None) -> str:
+def _normalised(text: str, cut: int | None = None) -> tuple[str, bool]:
     """HTML character references decoded ("https&#58;//", "&#8203;": a renderer would decode
     them), then NFKC (look-alike characters to plain ones) and no invisible characters, of the
     first `cut` characters. The normalised text is cut again: NFKC can make a character 18
-    (U+FDFA)."""
-    return strip_invisible(unicodedata.normalize("NFKC", html.unescape(text[:cut]))[:cut])
+    (U+FDFA). Also whether either cut dropped text."""
+    norm = unicodedata.normalize("NFKC", html.unescape(text[:cut]))
+    return strip_invisible(norm[:cut]), cut is not None and (len(text) > cut or len(norm) > cut)
+
+
+def _readable(text: str, cut: int | None = None) -> str:
+    return _normalised(text, cut)[0]
 
 
 def _unlink(text: str) -> str:
@@ -163,8 +168,20 @@ def precut(limit: int) -> int:
 def plain_text(body: Any, limit: int | None = None) -> str:
     """Markdown/HTML post body to one line of plain text. With `limit`, only the start of the
     body that can matter for a text of that length is cleaned."""
+    return _plain_text(body, limit)[0]
+
+
+def cut_text(body: Any, limit: int) -> tuple[str, bool]:
+    """plain_text(body, limit) cut to `limit` characters, and whether the post goes on past the
+    text: the text was cut, or only the start of the body was cleaned (NFKC growth included)."""
+    clean, dropped = _plain_text(body, limit)
+    text, truncated = truncate(clean, limit)
+    return text, truncated or dropped
+
+
+def _plain_text(body: Any, limit: int | None) -> tuple[str, bool]:
     text = body if isinstance(body, str) else ""
-    text = _readable(text, None if limit is None else precut(limit))
+    text, dropped = _normalised(text, None if limit is None else precut(limit))
     # Before the link and URL patterns: "ht**tps://x", "java``script:" or "https\://" must not
     # become a scheme only once the marks are gone.
     text = _ESCAPE.sub("", _md_inline(text))
@@ -175,7 +192,7 @@ def plain_text(body: Any, limit: int | None = None) -> str:
     text = _URL.sub(" ", text)
     text = _TAG.sub(" ", text)
     text = _MD_BLOCK.sub(" ", text)
-    return _SPACE.sub(" ", _unlink(text)).strip()
+    return _SPACE.sub(" ", _unlink(text)).strip(), dropped
 
 
 def truncate(text: str, limit: int) -> tuple[str, bool]:
@@ -289,9 +306,8 @@ def snippet(
     a beginning even when it is shorter than `text_chars`."""
     author, permlink = post["author"], post["permlink"]
     body = post.get("body")
-    text, truncated = truncate(plain_text(body, text_chars), text_chars)
     # Only the start of a long body is cleaned: its text is a beginning, however short.
-    truncated = truncated or (isinstance(body, str) and len(body) > precut(text_chars))
+    text, truncated = cut_text(body, text_chars)
     stats = stats_of(post)
     community = post.get("community")
     category = str(post.get("category") or "").lower()
