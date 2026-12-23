@@ -180,7 +180,23 @@ def test_nfkc_is_called_in_chunks_and_stops_at_the_cut(monkeypatch) -> None:
     text, truncated = cut_text("\ufdfa" * 17_000, 20_000)
     assert truncated and 19_000 < len(text) <= 20_000 and text.startswith("صلى الله")
     # Each U+FDFA is 18 characters out: chunks stop once precut(20_000) characters are out.
-    assert max(calls) <= snippets.NFKC_CHUNK and sum(calls) <= precut(20_000) // 18 + snippets.NFKC_CHUNK
+    assert max(calls) <= 1024 and sum(calls) <= precut(20_000) // 18 + 1024
+
+
+def test_a_chunk_without_split_points_stays_bounded(monkeypatch) -> None:
+    # U+0B3E joins the character before it, so no chunk may end before it: 81,000 of them with
+    # capped mark runs were one NFKC call of about 40 ms.
+    calls: list[int] = []
+    real = unicodedata.normalize
+
+    def spy(form: str, text: str) -> str:
+        if form == "NFKC":
+            calls.append(len(text))
+        return real(form, text)
+
+    monkeypatch.setattr(snippets.unicodedata, "normalize", spy)
+    cut_text(("\u0b3e" + "\u0344\u0f73" * 8) * 5000, 20_000)
+    assert calls and max(calls) <= 4096
 
 
 @pytest.mark.parametrize(
@@ -208,8 +224,8 @@ def test_long_mark_runs_are_cut_before_nfkc(monkeypatch, run: str) -> None:
 
     monkeypatch.setattr(snippets.unicodedata, "normalize", spy)
     text, _ = cut_text("q" + run * 8500 + " end", 20_000)
-    assert max(longest) <= snippets.MARKS_BEFORE_NFKC
-    assert text.startswith("q") and text.endswith(" end") and len(text) <= 1 + snippets.MARKS_BEFORE_NFKC + 4
+    assert max(longest) <= 16
+    assert text.startswith("q") and text.endswith(" end") and len(text) <= 1 + 16 + 4
 
 
 async def test_get_posts_cleans_on_the_cleaner_workers(make_server, node, monkeypatch) -> None:
@@ -358,40 +374,26 @@ def test_a_text_with_marks_in_many_ranges_uses_the_pattern_over_every_mark() -> 
     assert snippets._every_mark_stack.cache_info().currsize == 1
 
 
-async def test_a_hostile_thread_does_not_stall_the_event_loop(make_server, node) -> None:
+async def test_a_hostile_thread_does_not_stall_the_event_loop(make_server, node, monkeypatch) -> None:
+    # The thread is cleaned on the cleaner workers, not on the loop: there one hostile thread
+    # would stall every other request for the whole cleaning. Checked by thread, not by timing:
+    # gap timings flaked on a loaded machine once chunked NFKC made the cleaning fast.
+    import threading
+
     node.discussion = {"jsonrpc": "2.0", "id": 1, "result": flat(200, "\ufdfa" * 9000)}
-    srv = make_server()
-    args = {"author": ROOT[0], "permlink": ROOT[1], "max_replies": 200, "reply_chars": 2000}
+    names: list[str] = []
+    real = server.build_thread
 
-    async def longest_gap() -> float:
-        ticks: list[float] = []
+    def recording(*args: Any, **kw: Any) -> Any:
+        names.append(threading.current_thread().name)
+        return real(*args, **kw)
 
-        async def tick() -> None:
-            while True:
-                ticks.append(time.perf_counter())
-                await asyncio.sleep(0)
-
-        ticker = asyncio.create_task(tick())
-        await asyncio.sleep(0)
-        result = await srv.call_tool("get_discussion", args)
-        ticker.cancel()
-        assert not result.is_error
-        return max(b - a for a, b in zip(ticks, ticks[1:], strict=False))
-
-    # The loop kept running while the thread was cleaned: on the loop, one gap would last the
-    # whole cleaning. The worker holds the interpreter lock for each normalisation call, so the
-    # gaps are measured against the cleaning's own time, not a fixed bound. Caches are warmed
-    # first, and a loaded machine gets three tries: cleaning on the loop fails every one.
-    build_thread(node.discussion["result"], ROOT_KEY, "https://hive.blog", max_replies=200, reply_chars=2000)
-    started = time.perf_counter()
-    build_thread(node.discussion["result"], ROOT_KEY, "https://hive.blog", max_replies=200, reply_chars=2000)
-    alone = time.perf_counter() - started
-    gaps = []
-    for _ in range(3):
-        gaps.append(await longest_gap())
-        if gaps[-1] < alone / 2:
-            break
-    assert min(gaps) < alone / 2, (gaps, alone)
+    monkeypatch.setattr(server, "build_thread", recording)
+    result = await make_server().call_tool(
+        "get_discussion", {"author": ROOT[0], "permlink": ROOT[1], "max_replies": 200, "reply_chars": 2000}
+    )
+    assert not result.is_error
+    assert names and all(name.startswith("haf-ai-clean") for name in names)
 
 
 def test_threads_stop_at_six_levels() -> None:

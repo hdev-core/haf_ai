@@ -163,8 +163,11 @@ def _mark_ranges(points: list[int], kind: Callable[[int], bool]) -> list[str]:
 # Marks kept per run before NFKC: NFKC orders a run in quadratic time.
 MARKS_BEFORE_NFKC = 16
 # Characters normalised per NFKC call: one call over 17,000 x U+FDFA (306,000 characters out)
-# held the interpreter lock 92 ms, stalling every other request.
+# held the interpreter lock 92 ms, stalling every other request. A chunk with no safe split
+# point grows to at most NFKC_CHUNK_MAX, then is split anyway: only text of nothing but
+# joining characters and marks has none.
 NFKC_CHUNK = 1024
+NFKC_CHUNK_MAX = 4 * NFKC_CHUNK
 
 
 def _normalised(text: str, cut: int | None = None) -> tuple[str, bool]:
@@ -174,7 +177,8 @@ def _normalised(text: str, cut: int | None = None) -> tuple[str, bool]:
     (U+FDFA). Also whether either cut dropped text."""
     start = html.unescape(text[:cut])
     # NFKC puts each run of marks in order in quadratic time (17,000 alternating marks: 200 ms
-    # holding the interpreter lock); strip_invisible keeps two Mn of a run anyway.
+    # holding the interpreter lock); strip_invisible keeps two Mn of a run anyway. A run over
+    # 16 is cut before NFKC sorts it, so the two kept can differ from those of the whole run.
     start = _cap_mark_runs(start, MARKS_BEFORE_NFKC, sorted({ord(c) for c in start}), _is_non_starter)
     if cut is None:
         return strip_invisible(unicodedata.normalize("NFKC", start)), False
@@ -184,11 +188,13 @@ def _normalised(text: str, cut: int | None = None) -> tuple[str, bool]:
 
 def _nfkc_start(text: str, cut: int) -> tuple[str, bool]:
     """unicodedata.normalize("NFKC", text)[:cut], and whether the whole normalised text is
-    longer than `cut`, normalising chunk by chunk only until `cut` characters are out."""
+    longer than `cut`, normalising chunk by chunk only until `cut` characters are out. Exact
+    except where a chunk is split at NFKC_CHUNK_MAX: there a join or a mark order across the
+    split may be missed."""
     parts, size, start = [], 0, 0
     while start < len(text) and size <= cut:
         end = min(start + NFKC_CHUNK, len(text))
-        while end < len(text) and not _starts_fresh(text[end]):
+        while end < len(text) and end - start < NFKC_CHUNK_MAX and not _starts_fresh(text[end]):
             end += 1
         piece = unicodedata.normalize("NFKC", text[start:end])
         parts.append(piece)

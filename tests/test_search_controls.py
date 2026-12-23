@@ -628,6 +628,20 @@ def test_similar_posts_counts_as_a_search() -> None:
     assert "too many searches" in replies[1]["result"]["structuredContent"]["error"]["message"]
 
 
+def test_a_tool_name_of_the_wrong_type_is_still_charged() -> None:
+    # A list name raised in the search-tools test, and the limiter served such calls unmetered.
+    with make_client(FakeNode(), **PROXY, rate_limit_per_min=1) as client:
+        replies = [
+            client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": ["x"]}},
+                headers={**HEADERS, "X-Real-IP": "198.51.100.1"},
+            ).json()
+            for i in (1, 2)
+        ]
+    assert code_of(replies[1]) == "rate_limited"
+
+
 def test_searches_refused_per_client_do_not_spend_the_global_limit() -> None:
     limits = {"search_rate_limit_per_min": 1, "global_rate_limit_per_min": 3}
     with make_client(FakeNode(), **PROXY, **limits) as client:

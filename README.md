@@ -70,7 +70,8 @@ the one local user in stdio mode.
   counts toward the 10 s slow limit
   below; a failed second request costs only the recent posts. A node that refuses the date filter
   is not asked for the window again for an hour.
-- In HTTP mode, each client may search 10 times a minute, within its 60 tool calls a minute;
+- In HTTP mode, each client may call `search_posts` and `similar_posts` 10 times a minute
+  together, within its 60 tool calls a minute;
   all clients together make at most 600 tool calls a minute. The last 20% of those are kept for
   light clients: those whose recent rate of tool calls, refused ones included, is at most 15 a
   minute (a count decaying over a minute; IPv6 clients per /48), whatever the per-client limit.

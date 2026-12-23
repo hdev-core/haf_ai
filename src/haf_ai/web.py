@@ -327,7 +327,9 @@ class RateLimitMiddleware:
             log.warning("a trusted proxy sent no valid X-Real-IP; such requests share one rate-limit bucket")
             self._warned_no_header = True
         params = message.get("params")
-        search = isinstance(params, dict) and params.get("name") in SEARCH_TOOLS
+        name = params.get("name") if isinstance(params, dict) else None
+        # A list or object name would raise in the set test and be served unmetered.
+        search = isinstance(name, str) and name in SEARCH_TOOLS
         heavy = self.recent.add(bucket) > LIGHT_CALLS_PER_MIN
         checks = [(self.limiter, bucket, "tool calls")]
         if search and self.search_limiter is not None:
