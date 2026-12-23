@@ -293,15 +293,18 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
     similar_cache = TTLCache(settings.cache_ttl_s, settings.cache_max_entries)
     breaker = CircuitBreaker(trip_clients=settings.breaker_clients)
     threads_in_flight = asyncio.Semaphore(THREADS_IN_FLIGHT)
+    # get_posts' own slots: threads hold theirs through the hivemind fetch, and a slow hivemind
+    # must not hold up get_posts, whose fetches are done before it cleans.
+    posts_in_flight = asyncio.Semaphore(THREADS_IN_FLIGHT)
     # Its own workers, not the default pool the resolver (web.py) also uses.
     cleaner = ThreadPoolExecutor(max_workers=THREADS_IN_FLIGHT, thread_name_prefix="haf-ai-clean")
 
-    def hand_to_cleaner(job: Callable[[], Any]) -> asyncio.Future[Any]:
-        """Start `job` on the cleaner workers; the caller's threads_in_flight slot is released
-        when the worker is done. A worker cannot be stopped: a cancelled call keeps its slot
-        until then, so cancelled calls cannot pile up more cleaning than THREADS_IN_FLIGHT."""
+    def hand_to_cleaner(job: Callable[[], Any], slots: asyncio.Semaphore) -> asyncio.Future[Any]:
+        """Start `job` on the cleaner workers; the caller's slot in `slots` is released when the
+        worker is done. A worker cannot be stopped: a cancelled call keeps its slot until then,
+        so cancelled calls cannot pile up more cleaning than the slots allow."""
         work = asyncio.get_running_loop().run_in_executor(cleaner, job)
-        work.add_done_callback(lambda _: threads_in_flight.release())
+        work.add_done_callback(lambda _: slots.release())
         return work
 
     async def probe() -> None:
@@ -379,7 +382,8 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
                     max_replies=max_replies,
                     reply_chars=reply_chars,
                     exclude_low_quality=exclude_low_quality,
-                )
+                ),
+                threads_in_flight,
             )
             handed_off = True
             return {**await asyncio.shield(work), **extra}
@@ -525,11 +529,11 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
                 return posts
 
             # On the cleaner workers, as threads are: 20 hostile bodies would stall the loop.
-            await threads_in_flight.acquire()
+            await posts_in_flight.acquire()
             try:
-                work = hand_to_cleaner(clean)
+                work = hand_to_cleaner(clean, posts_in_flight)
             except BaseException:
-                threads_in_flight.release()
+                posts_in_flight.release()
                 raise
             posts = await asyncio.shield(work)
             return ok_result({

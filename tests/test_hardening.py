@@ -159,6 +159,26 @@ async def test_get_posts_cleans_on_the_cleaner_workers(make_server, node, monkey
     assert names and all(name.startswith("haf-ai-clean") for name in names)
 
 
+async def test_get_posts_does_not_wait_for_slow_thread_fetches(make_server, monkeypatch) -> None:
+    gate = asyncio.Event()
+    fetch = upstream.Upstreams.hivemind_vote_free
+
+    async def held(self: Any, method: str, params: Any) -> Any:
+        if "get_discussion" in method:
+            await gate.wait()  # hivemind slow to return the thread
+        return await fetch(self, method, params)
+
+    monkeypatch.setattr(upstream.Upstreams, "hivemind_vote_free", held)
+    srv = make_server()
+    args = {"author": ROOT[0], "permlink": ROOT[1]}
+    threads = [asyncio.create_task(srv.call_tool("get_discussion", args)) for _ in range(server.THREADS_IN_FLIGHT)]
+    await asyncio.sleep(0.05)  # every thread slot is now held through its fetch
+    posts = await asyncio.wait_for(srv.call_tool("get_posts", {"ids": [f"{ROOT[0]}/{ROOT[1]}"]}), 2)
+    assert not posts.is_error
+    gate.set()
+    assert not any(r.is_error for r in await asyncio.gather(*threads))
+
+
 def test_nested_metadata_within_the_size_cap_is_ignored() -> None:
     post = {"author": "alice", "permlink": "p", "body": "b", "json_metadata": "[" * 5000 + "]" * 5000}
     assert slim_post(post, 500)["json_metadata"] == {"tags": []}
