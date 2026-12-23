@@ -83,7 +83,8 @@ class Settings:
             search_slots=int(_env("SEARCH_SLOTS", "2")),
             search_queue_s=float(_env("SEARCH_QUEUE_S", "2")),
             cache_ttl_s=float(_env("CACHE_TTL_S", "600")),
-            cache_max_entries=int(_env("CACHE_MAX_ENTRIES", "1000")),
+            # At least 1: a cache of 0 or fewer entries cannot store and fails every search.
+            cache_max_entries=max(1, int(_env("CACHE_MAX_ENTRIES", "1000"))),
             rate_limit_per_min=int(_env("RATE_LIMIT_PER_MIN", "60")),
             trusted_proxies=_list("TRUSTED_PROXIES"),
             allowed_hosts=_list("ALLOWED_HOSTS"),

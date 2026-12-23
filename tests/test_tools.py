@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
 from mcp import Client
 
 from .conftest import REPLY, ROOT
@@ -51,6 +52,42 @@ async def test_resolve_url_returns_bounded_ordered_thread(make_server, node) -> 
     assert len(json.dumps(out, ensure_ascii=False)) <= 32_000
 
 
+def _nested_reply(discussion: dict[str, Any], root: str) -> str:
+    """A reply in the thread under `root` that has replies of its own."""
+    seen, todo = set(), list(discussion[root]["replies"])
+    while todo:
+        key = todo.pop(0)
+        if key in seen:
+            continue
+        seen.add(key)
+        if discussion[key]["replies"]:
+            return key
+        todo += discussion[key]["replies"]
+    raise AssertionError("no nested reply")
+
+
+async def test_a_reply_link_opens_the_reply_inside_its_thread(make_server, node) -> None:
+    root = f"{ROOT[0]}/{ROOT[1]}"
+    reply = _nested_reply(node.discussion["result"], root)
+    url = f"https://hive.blog/hive/@{root}#@{reply}"
+    async with Client(make_server()) as client:
+        out = payload(await client.call_tool("resolve_url", {"url": url}))
+    assert f"{out['post']['author']}/{out['post']['permlink']}" == reply
+    assert out["thread_post"]["author"] == ROOT[0] and out["thread_post"]["link"].endswith(ROOT[1])
+    assert out["replies"] and all(r["parent"] != root for r in out["replies"])
+    assert "reply_not_in_thread" not in out
+
+
+@pytest.mark.parametrize("fragment", ["#@mallory/fake-statement", f"#@{ROOT[0]}/other-post"])
+async def test_a_reply_link_outside_the_thread_opens_the_linked_post(make_server, node, fragment) -> None:
+    url = f"https://hive.blog/hive/@{ROOT[0]}/{ROOT[1]}{fragment}"
+    async with Client(make_server()) as client:
+        out = payload(await client.call_tool("resolve_url", {"url": url}))
+    assert (out["post"]["author"], out["post"]["permlink"]) == ROOT
+    assert out["reply_not_in_thread"] == "@" + fragment[2:] and "thread_post" not in out
+    assert node.calls.count("bridge.get_discussion") == 1
+
+
 async def test_get_discussion_not_found_is_typed_error(make_server) -> None:
     async with Client(make_server()) as client:
         result = await client.call_tool("get_discussion", {"author": "blocktrades", "permlink": "no-such-post"})
@@ -67,7 +104,9 @@ async def test_invalid_arguments_are_typed_errors(make_server) -> None:
         )
         bad_account = await client.call_tool("get_discussion", {"author": "x", "permlink": ROOT[1]})
         bad_account_id = await client.call_tool("get_posts", {"ids": ["bad name!/post"]})
-    for r in (bad_url, bad_id, bad_limit, bad_account, bad_account_id):
+        # The Kelvin sign lowercases to "k": a look-alike is not a name.
+        look_alike = await client.call_tool("get_discussion", {"author": "\u212aelvin", "permlink": ROOT[1]})
+    for r in (bad_url, bad_id, bad_limit, bad_account, bad_account_id, look_alike):
         assert r.is_error and r.structured_content["error"]["code"] == "invalid_argument"
 
 

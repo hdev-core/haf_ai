@@ -621,6 +621,13 @@ def test_searches_refused_per_client_do_not_spend_the_global_limit() -> None:
     assert [code_of(r) for r in others] == ["ok", "ok"]  # 3 global tokens: a0, b0, b1
 
 
+def test_a_cache_size_below_one_is_one(monkeypatch) -> None:
+    from haf_ai.config import Settings
+
+    monkeypatch.setenv("HAF_AI_CACHE_MAX_ENTRIES", "-1")
+    assert Settings.from_env().cache_max_entries == 1
+
+
 def test_search_control_defaults(monkeypatch) -> None:
     from haf_ai.config import Settings
 

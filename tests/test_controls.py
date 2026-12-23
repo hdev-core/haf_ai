@@ -30,3 +30,12 @@ def test_ids_reject_a_trailing_newline() -> None:
     assert not is_post_id("alice\n", "post")
     assert not is_post_id("alice", "post\n")
     assert is_post_id("alice", "post")
+
+
+def test_the_user_agent_carries_the_package_version() -> None:
+    from haf_ai import __version__
+    from haf_ai.upstream import Upstreams
+
+    from .conftest import settings
+
+    assert Upstreams(settings())._client.headers["User-Agent"] == f"haf-ai/{__version__}"

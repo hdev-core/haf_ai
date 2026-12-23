@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
+
 from haf_ai import ranking
 
 NOW = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
@@ -59,6 +61,41 @@ def test_reception_is_capped_and_survives_junk() -> None:
     assert ranking.reception(post("a", votes="x", payout=None, rep=float("nan"))) == 0.0
     assert ranking.reception({"stats": "bad", "payout": "-5", "author_reputation": -40}) == 0.0
     assert ranking.reception(post("a", votes=20)) < ranking.reception(post("a", votes=100))
+
+
+def test_flagged_posts_get_no_reception() -> None:
+    for flag in ("gray", "hide"):
+        flagged = post("a", votes=ranking.VOTES_CAP, payout=ranking.PAYOUT_CAP)
+        flagged["stats"][flag] = True
+        assert ranking.reception(flagged) == 0.0
+
+
+def test_the_documented_lifts() -> None:
+    old = ranking.BASE
+    assert (ranking.BASE + ranking.W_RECEPTION) / old == 1.625
+    assert (ranking.BASE + ranking.W_RECENCY + ranking.W_RECEPTION) / old == 2.5
+    # 1.625 at rank 5 passes the first match; 2.5 at rank 10 passes every closer one.
+    assert ranking.relevance(5) * 1.625 > ranking.relevance(0)
+    assert ranking.relevance(10) * 2.5 > ranking.relevance(0)
+    assert ranking.relevance(20) * 1.625 > ranking.relevance(9) and ranking.relevance(20) * 1.625 < ranking.relevance(8)
+
+
+@pytest.mark.parametrize(
+    ("age_days", "rank", "position"),
+    [
+        # Reception alone (old posts): rank 5 and 6 pass the first match, 7 does not; rank 20
+        # passes from rank 9 on, rank 39 from rank 21 on.
+        (3000, 5, 0), (3000, 6, 0), (3000, 7, 1), (3000, 20, 9), (3000, 39, 21),
+        # Recency and reception (a new post): rank 10 and 14 pass the first match, 15 does
+        # not; rank 39 passes from rank 10 on.
+        (0, 10, 0), (0, 14, 0), (0, 15, 1), (0, 39, 10),
+    ],
+)
+def test_the_documented_examples_hold_in_a_real_rerank(age_days: int, rank: int, position: int) -> None:
+    items = [(post(f"old{i}", 3000), ranking.relevance(i)) for i in range(40)]
+    lifted = post("lifted", age_days, votes=ranking.VOTES_CAP, payout=ranking.PAYOUT_CAP)
+    items[rank] = (lifted, ranking.relevance(rank))
+    assert names(ranking.rerank(items, NOW)).index("lifted") == position
 
 
 def test_rerank_keeps_relevance_in_charge() -> None:
