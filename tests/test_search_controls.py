@@ -630,3 +630,44 @@ def test_search_control_defaults(monkeypatch) -> None:
     assert (s.search_rate_limit_per_min, s.breaker_clients, s.rate_limit_per_min) == (10, 3, 60)
     monkeypatch.setenv("HAF_AI_BREAKER_CLIENTS", "1")
     assert Settings.from_env().breaker_clients == 2
+
+
+def test_ipv6_clients_count_once_per_48_towards_the_quorum() -> None:
+    clock = Clock()
+    breaker = CircuitBreaker(trip_clients=2, clock=clock)
+    for i in range(5):  # five /64s of one /48
+        breaker.record(f"2001:db8:1:{i}::/64", ok=False, elapsed_s=1)
+    assert breaker.state == "closed"
+    breaker.record("2001:db8:2::/64", ok=False, elapsed_s=1)
+    assert breaker.state == "open"
+
+
+def test_outcomes_from_before_the_breaker_last_changed_do_not_count() -> None:
+    clock = Clock()
+    breaker = opened(clock, reset_s=60)
+    started = breaker.epoch - 1  # these searches started before it opened
+    clock.now += 60
+    breaker.start_probe()
+    breaker.end_probe("ok", elapsed_s=1)
+    assert breaker.state == "closed"
+    for client in "cde":  # they end now, slow or failed
+        breaker.record(client, ok=False, elapsed_s=1, epoch=started)
+    assert breaker.state == "closed"
+    # The clients themselves are still charged: two strikes pause c.
+    breaker.record("c", ok=False, elapsed_s=1, epoch=breaker.epoch)
+    busy_after(lambda: breaker.admit("c"))
+    for client in "fg":  # searches of the current epoch still open it
+        breaker.record(client, ok=False, elapsed_s=1, epoch=breaker.epoch)
+    assert breaker.state == "open"
+
+
+def test_busy_clients_cannot_use_the_global_reserve() -> None:
+    limits = {"rate_limit_per_min": 20, "global_rate_limit_per_min": 10}
+    heavy = {"X-Real-IP": "198.51.100.1"}
+    with make_client(FakeNode(), **PROXY, **limits) as client:
+        codes = [code_of(search(client, i, f"h{i}", heavy)) for i in range(10)]
+        light = code_of(search(client, 99, "light", {"X-Real-IP": "198.51.100.2"}))
+    # 10 global tokens, 2 of them reserved: the heavy client is light (5 of its 20) for its
+    # first 5 calls, then stops at the reserve; a light client still gets in.
+    assert codes[:8] == ["ok"] * 8 and "rate_limited" in codes[8:]
+    assert light == "ok"

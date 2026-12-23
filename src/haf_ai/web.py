@@ -10,9 +10,10 @@ block one host is usually given.
   cannot be told apart, and serving them unmetered would let anything behind the proxy that
   drops the header skip the limit.
 Only tools/call requests are charged, search_posts also against its own stricter per-client
-limit; the bucket is also the client the search controls count (controls.CLIENT). An exhausted
-bucket answers a tool result with the
-`rate_limited` code, not an HTTP error, so the agent can read it. Every POST body is capped at
+limit; the bucket is also the client the search controls count (controls.CLIENT). The global
+limit keeps a reserve for light clients: a few busy addresses cannot use it all up for everyone
+(GLOBAL_RESERVE_SHARE). An exhausted bucket answers a tool result with the `rate_limited`
+code, not an HTTP error, so the agent can read it. Every POST body is capped at
 MAX_BODY_BYTES: a tool call is a few hundred bytes.
 """
 
@@ -48,6 +49,11 @@ RESOLVE_MISS_S = 5.0
 # How long a request body may take to arrive.
 BODY_TIMEOUT_S = 10.0
 GLOBAL_BUCKET = "*"
+# The last share of the global bucket is kept for light clients, those that used at most
+# LIGHT_CLIENT_SHARE of their own per-minute limit: ten addresses at the per-client limit use 600
+# calls a minute, the whole default global limit, and would otherwise lock every other client out.
+GLOBAL_RESERVE_SHARE = 0.2
+LIGHT_CLIENT_SHARE = 0.25
 # The bucket shared by trusted-proxy requests without a valid X-Real-IP.
 NO_HEADER_BUCKET = "trusted-proxy-without-x-real-ip"
 
@@ -62,18 +68,26 @@ class RateLimiter:
         self._clock = clock
         self._buckets: dict[str, tuple[float, float]] = {}
 
-    def take(self, client: str) -> float:
-        """0 if the call may go ahead, else the seconds until it could."""
+    def _level(self, client: str, now: float) -> float:
+        tokens, last = self._buckets.get(client, (float(self.per_min), now))
+        return min(float(self.per_min), tokens + (now - last) * self.per_min / 60.0)
+
+    def used_share(self, client: str) -> float:
+        """How much of its limit `client` has used, 0 (none) to 1 (all)."""
+        return 1.0 - self._level(client, self._clock()) / self.per_min if self.per_min > 0 else 0.0
+
+    def take(self, client: str, reserve: float = 0.0) -> float:
+        """0 if the call may go ahead, else the seconds until it could. `reserve`: tokens the
+        call must leave in the bucket."""
         now = self._clock()
         rate = self.per_min / 60.0
-        tokens, last = self._buckets.get(client, (float(self.per_min), now))
-        tokens = min(float(self.per_min), tokens + (now - last) * rate)
-        if tokens >= 1:
+        tokens = self._level(client, now)
+        if tokens >= 1 + reserve:
             self._buckets[client] = (tokens - 1, now)
             self._prune()
             return 0.0
         self._buckets[client] = (tokens, now)
-        return (1 - tokens) / rate
+        return (1 + reserve - tokens) / rate
 
     def _prune(self) -> None:
         if len(self._buckets) <= MAX_BUCKETS:
@@ -288,7 +302,10 @@ class RateLimitMiddleware:
             checks.append((self.global_limiter, GLOBAL_BUCKET, "tool calls"))
         for limiter, key, what in checks:
             if limiter.per_min > 0:
-                wait = limiter.take(key)
+                reserve = 0.0
+                if limiter is self.global_limiter and self.limiter.used_share(bucket) > LIGHT_CLIENT_SHARE:
+                    reserve = limiter.per_min * GLOBAL_RESERVE_SHARE
+                wait = limiter.take(key, reserve)
                 if wait:
                     return wait, what, message.get("id"), bucket
         return 0.0, "", message.get("id"), bucket

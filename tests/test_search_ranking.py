@@ -125,7 +125,8 @@ async def test_the_breaker_is_charged_only_the_time_given() -> None:
 
 async def test_since_until_map_to_one_ranged_search(make_server, node) -> None:
     template = node.search[0]
-    node.ranged_search = [dated(template, "inrange", 40)]
+    late = dated(template, "late", 0, created="2026-12-01T05:00:00")  # in the widened day only
+    node.ranged_search = [dated(template, "inrange", 40), late]
     async with Client(make_server()) as client:
         out = payload(await client.call_tool(
             "search_posts", {"query": "gardening", "since": "2026-10-01", "until": "2026-12-01T06:30:00+02:00"}
@@ -133,8 +134,10 @@ async def test_since_until_map_to_one_ranged_search(make_server, node) -> None:
         open_end = payload(await client.call_tool("search_posts", {"query": "gardening", "since": "2026-10-01"}))
     assert authors(out) == ["inrange"]
     assert out["since"] == "2026-10-01T00:00:00Z" and out["until"] == "2026-12-01T04:30:00Z"
+    # HiveSense is asked for whole days; posts outside the caller's range are dropped.
     assert node.raw_search_params[0]["from-block"] == "2026-10-01 00:00:00"
-    assert node.raw_search_params[0]["to-block"] == "2026-12-01 04:30:00"
+    assert node.raw_search_params[0]["to-block"] == "2026-12-02 00:00:00"
+    assert authors(open_end) == ["inrange", "late"]
     # A different window is a different cache entry; no recent pool on a ranged search.
     assert not open_end["cached"] and open_end["until"] is None
     assert "to-block" not in node.raw_search_params[1]
@@ -155,11 +158,62 @@ async def test_bad_sort_and_dates_are_invalid_arguments(make_server, node) -> No
     assert node.calls.count(SEARCH) == 0
 
 
-async def test_a_too_wide_range_is_refused_by_hivesense(make_server, node) -> None:
+async def test_a_range_hivesense_refuses_is_an_invalid_argument(make_server, node) -> None:
     node.ranged_search_error = (400, {"code": "P0001", "message": "Block range too wide"})
     async with Client(make_server()) as client:
-        result = await client.call_tool("search_posts", {"query": "a", "since": "2025-01-01"})
-    assert error_code(result) == "invalid_argument"
+        result = await client.call_tool("search_posts", {"query": "a", "since": "2026-11-01"})
+    assert error_code(result) == "invalid_argument" and node.calls.count(SEARCH) == 1
+
+
+@pytest.mark.parametrize(
+    "args",
+    [{"since": "2026-09-01"}, {"since": "2026-01-01", "until": "2026-06-01"}, {"since": "2026-12-23"}],
+)
+async def test_too_wide_or_future_ranges_are_refused_before_hivesense(make_server, node, args) -> None:
+    async with Client(make_server()) as client:
+        result = await client.call_tool("search_posts", {"query": "a", **args})
+    assert error_code(result) == "invalid_argument" and node.calls.count(SEARCH) == 0
+
+
+async def test_until_alone_starts_the_widest_range_before_it(make_server, node) -> None:
+    node.ranged_search = []
+    async with Client(make_server()) as client:
+        out = payload(await client.call_tool("search_posts", {"query": "a", "until": "2026-11-30"}))
+    assert out["since"] == "2026-08-31T00:00:00Z" and out["until"] == "2026-12-01T00:00:00Z"
+    assert node.raw_search_params[0]["from-block"] == "2026-08-31 00:00:00"
+
+
+async def test_ranges_share_a_cache_entry_per_day(make_server, node) -> None:
+    node.ranged_search = []
+    async with Client(make_server()) as client:
+        first = payload(await client.call_tool("search_posts", {"query": "a", "since": "2026-11-01T03:00:00"}))
+        second = payload(await client.call_tool("search_posts", {"query": "a", "since": "2026-11-01T17:45:10"}))
+    assert not first["cached"] and second["cached"] and node.calls.count(SEARCH) == 1
+    assert second["since"] == "2026-11-01T17:45:10Z"
+
+
+async def test_an_end_past_now_is_left_open(make_server, node) -> None:
+    node.ranged_search = []
+    async with Client(make_server()) as client:
+        await client.call_tool("search_posts", {"query": "a", "since": "2026-12-01", "until": "2026-12-22T13:00:00"})
+    assert "to-block" not in node.raw_search_params[0]
+
+
+async def test_one_ranged_search_at_a_time(make_server, node) -> None:
+    srv = make_server()
+    node.ranged_search = []
+    node.ranged_search_delay_s = 0.3
+
+    async def ranged(client: str, query: str) -> Any:
+        return await as_client(client, srv.call_tool("search_posts", {"query": query, "since": "2026-12-01"}))
+
+    first = asyncio.create_task(ranged("a", "one"))
+    await asyncio.sleep(0.1)
+    second = await ranged("b", "two")
+    plain = await as_client("c", srv.call_tool("search_posts", {"query": "three"}))
+    assert not (await first).is_error
+    assert error_code(second) == "busy" and not plain.is_error
+    assert payload(await srv.call_tool("node_status", {}))["search_breaker"] == "closed"
 
 
 async def test_sort_recent_lists_newest_first_from_the_same_cache_entry(make_server, node) -> None:
@@ -217,6 +271,12 @@ async def test_a_bare_until_date_includes_that_day(make_server, node) -> None:
     assert node.raw_search_params[0]["to-block"] == "2026-12-02 00:00:00"
 
 
+@pytest.mark.parametrize("until", ["20261201", "2026-W49-2"])
+def test_every_bare_date_form_includes_that_day(until: str) -> None:
+    assert server._when(until, "until", day_end=True) == datetime(2026, 12, 2, tzinfo=UTC)
+    assert server._when("2026-12-01T00:00:00", "until", day_end=True) == datetime(2026, 12, 1, tzinfo=UTC)
+
+
 @pytest.mark.skipif(not hasattr(time, "tzset"), reason="needs time.tzset")
 def test_a_date_without_a_zone_is_utc_whatever_the_local_zone(monkeypatch) -> None:
     monkeypatch.setenv("TZ", "Asia/Tokyo")
@@ -235,3 +295,31 @@ async def test_sort_recent_includes_the_recent_pool(make_server, node) -> None:
     async with Client(make_server()) as client:
         out = payload(await client.call_tool("search_posts", {"query": "x", "sort": "recent"}))
     assert authors(out) == ["fresh", "old"]
+
+
+async def test_a_refused_date_filter_is_asked_again_after_a_while(make_server, node, monkeypatch) -> None:
+    monkeypatch.setattr(server, "RECENT_REFUSED_S", 0.0)
+    template = node.search[0]
+    node.search = [dated(template, "old", 2000)]
+    node.ranged_search_error = (400, {"code": "P0001", "message": "unknown parameter"})
+    async with Client(make_server()) as client:
+        await client.call_tool("search_posts", {"query": "one"})
+        await client.call_tool("search_posts", {"query": "two"})
+    assert len([p for p in node.raw_search_params if "from-block" in p]) == 2
+
+
+async def test_no_recent_search_without_time_left_in_the_callers_wait(make_server, node) -> None:
+    template = node.search[0]
+    node.search = [dated(template, "old", 2000)]
+    node.ranged_search = [dated(template, "fresh", 3)]
+    async with Client(make_server(search_timeout_s=server.RECENT_MIN_LEFT_S + 0.5)) as client:
+        out = payload(await client.call_tool("search_posts", {"query": "x"}))
+    assert authors(out) == ["old"] and node.calls.count(SEARCH) == 1
+
+
+async def test_the_sorts_are_an_enum_in_the_tool_schema(make_server) -> None:
+    async with Client(make_server()) as client:
+        tools = {t.name: t.input_schema for t in (await client.list_tools()).tools}
+    assert tools["search_posts"]["properties"]["sort"]["enum"] == list(server.SEARCH_SORTS)
+    assert tools["similar_posts"]["properties"]["sort"]["enum"] == list(server.SEARCH_SORTS)
+    assert tools["get_ranked_posts"]["properties"]["sort"]["enum"] == list(server.RANKED_SORTS)
