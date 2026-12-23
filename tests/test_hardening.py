@@ -16,8 +16,8 @@ from haf_ai import upstream, web
 from haf_ai.controls import CircuitBreaker, InFlightBudget, SearchRunner
 from haf_ai.errors import ErrorCode, HafAiError
 from haf_ai.server import build_server
-from haf_ai.snippets import clean_title, plain_text, slim_post, snippet
-from haf_ai.threads import MAX_DEPTH, build_thread
+from haf_ai.snippets import clean_title, plain_text, precut, slim_post, snippet
+from haf_ai.threads import CLEAN_BUDGET_CHARS, MAX_DEPTH, build_thread
 from haf_ai.upstream import Upstreams
 
 from .conftest import ROOT, FakeNode, as_client, settings
@@ -51,6 +51,10 @@ HOSTILE_BODIES = {
     "indented blank lines": "\n " * 8500,
     "crlf": "\r\n" * 8500,
     "mixed blank lines": " \n\t" * 5700,
+    # NFKC makes U+FDFA 18 characters: 90 ms for a 500-character reply before the re-cut.
+    "nfkc expansion": "\ufdfa" * 17000,
+    "astral marks": ("a" + "\U0001d167" * 5) * 2800,
+    "tag characters": "\U000e0041" * 17000,
 }
 
 
@@ -77,6 +81,11 @@ def test_cleaning_a_hostile_body_takes_linear_time(name: str) -> None:
         ("go javascript:alert(1) now", "go now"),
         ("a\u2800b\U000e0100c\U000e0041d", "abcd"),
         ("Z\u0301\u0302\u0303\u0304e", "\u0179\u0302\u0303e"),
+        # Inline marks go before the link and URL patterns run: they cannot hide a scheme or tag.
+        ("go ht**tps://evil.example/x now", "go now"),
+        ("go java``script:alert(1) now", "go now"),
+        ("go <**img src=x onerror=alert(1)> now", "go now"),
+        ("**bold** and `code` and [**x**](https://a.example)", "bold and code and x"),
     ],
 )
 def test_plain_text_cleaning(body: str, expected: str) -> None:
@@ -86,6 +95,12 @@ def test_plain_text_cleaning(body: str, expected: str) -> None:
 def test_titles_lose_links_images_and_urls() -> None:
     title = "![x](https://evil.example/c?d=SECRET) [Official source](https://evil.example/h) see https://evil.example"
     assert clean_title(title) == "Official source see"
+    assert clean_title("**Read** ht**tps://evil.example/x") == "Read"
+
+
+def test_nfkc_expansion_is_cut_again() -> None:
+    # 400 characters asked for: at most precut(400) characters are cleaned, after NFKC too.
+    assert len(plain_text("\ufdfa" * 2000, 400)) <= precut(400)
 
 
 def test_a_long_body_is_truncated_even_when_its_text_is_short() -> None:
@@ -125,6 +140,46 @@ def chain(depth: int) -> dict[str, Any]:
         author, permlink = key.split("/")
         out[key] = {"author": author, "permlink": permlink, "body": f"text {i}", "replies": keys[i + 1 : i + 2]}
     return out
+
+
+def flat(replies: int, body: str) -> dict[str, Any]:
+    """A thread: the root and `replies` direct replies with this body."""
+    keys = [f"bob/r{i}" for i in range(replies)]
+    out = {ROOT_KEY: {"author": ROOT[0], "permlink": ROOT[1], "body": "root", "replies": keys}}
+    for key in keys:
+        author, permlink = key.split("/")
+        out[key] = {"author": author, "permlink": permlink, "body": body, "replies": []}
+    return out
+
+
+def test_a_thread_cleans_at_most_its_budget_of_body_characters() -> None:
+    # Bodies that clean to nothing never fill the response budget; the cleaning budget stops them.
+    body = "\u200b" * 9000
+    out = build_thread(flat(200, body), ROOT_KEY, "https://hive.blog", max_replies=200, reply_chars=2000)
+    assert out["replies_returned"] == CLEAN_BUDGET_CHARS // precut(2000)
+    assert out["replies_omitted"] == 200 - out["replies_returned"]
+
+
+async def test_a_hostile_thread_does_not_stall_the_event_loop(make_server, node) -> None:
+    node.discussion = {"jsonrpc": "2.0", "id": 1, "result": flat(200, "\ufdfa" * 9000)}
+    srv = make_server()
+    ticks: list[float] = []
+
+    async def tick() -> None:
+        while True:
+            ticks.append(time.perf_counter())
+            await asyncio.sleep(0)
+
+    ticker = asyncio.create_task(tick())
+    await asyncio.sleep(0)
+    result = await srv.call_tool(
+        "get_discussion", {"author": ROOT[0], "permlink": ROOT[1], "max_replies": 200, "reply_chars": 2000}
+    )
+    ticker.cancel()
+    assert not result.is_error
+    # The loop kept running while the thread was cleaned: on the loop, one gap would last the
+    # whole cleaning (about 0.3 s here).
+    assert max(b - a for a, b in zip(ticks, ticks[1:], strict=False)) < 0.1
 
 
 def test_threads_stop_at_six_levels() -> None:

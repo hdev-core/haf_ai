@@ -291,7 +291,10 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
                 raise HafAiError(ErrorCode.NOT_FOUND, f"no post {key}")
             if not _is(result[key], (author, permlink)):
                 raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "hivemind returned an unexpected shape")
-            return build_thread(
+            # In a worker thread: cleaning a hostile thread takes seconds of CPU, which on the event
+            # loop would stall every other request (/health included).
+            return await asyncio.to_thread(
+                build_thread,
                 result,
                 key,
                 settings.frontend_url,

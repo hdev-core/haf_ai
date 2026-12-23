@@ -7,11 +7,10 @@ characters a human reader cannot see but a model reads.
 
 from __future__ import annotations
 
+import functools
 import json
 import re
-import sys
 import unicodedata
-from collections.abc import Callable
 from typing import Any, TypeGuard
 from urllib.parse import quote
 
@@ -50,24 +49,7 @@ _SPACE = re.compile(r"\s+")
 TITLE_CHARS = 200
 
 
-def _char_class(hide: Callable[[int], bool]) -> str:
-    """A regex character class of the code points `hide` selects, written as ranges (a class
-    listing thousands of single characters is tested one by one: seconds per post)."""
-    ranges: list[tuple[int, int]] = []
-    start = None
-    for cp in range(sys.maxunicode + 2):
-        if cp <= sys.maxunicode and hide(cp):
-            if start is None:
-                start = cp
-        elif start is not None:
-            ranges.append((start, cp - 1))
-            start = None
-    body = "".join(
-        re.escape(chr(a)) if a == b else f"{re.escape(chr(a))}-{re.escape(chr(b))}" for a, b in ranges
-    )
-    return f"[{body}]"
-
-
+@functools.lru_cache(maxsize=65_536)
 def _is_invisible(cp: int) -> bool:
     """Characters that render as nothing: controls (bar tab, newline, carriage return),
     format characters (zero-width, bidirectional overrides, the Unicode "Tag" block used for
@@ -83,19 +65,33 @@ def _is_invisible(cp: int) -> bool:
     )
 
 
-_INVISIBLE = re.compile(_char_class(_is_invisible))
-# More than two combining marks in a row only stack glyphs ("Zalgo" text): keep two.
-_MARK = _char_class(lambda cp: unicodedata.category(chr(cp)) == "Mn")
-_MARK_STACK = re.compile(f"({_MARK}{{2}}){_MARK}+")
+@functools.lru_cache(maxsize=65_536)
+def _is_mark(cp: int) -> bool:
+    return unicodedata.category(chr(cp)) == "Mn"
 
 
 def strip_invisible(text: str) -> str:
-    return _MARK_STACK.sub(r"\1", _INVISIBLE.sub("", text))
+    """Invisible characters removed, and more than two combining marks in a row cut to two
+    (more only stack glyphs: "Zalgo" text).
+
+    Only the distinct characters of `text` are tested, and the mark pattern lists only the
+    marks it holds: a regex class of every invisible code point or every mark (thousands of
+    ranges) cost about a microsecond per character, 60 ms for one hostile reply."""
+    present = {ord(c) for c in text}
+    hidden = [cp for cp in present if _is_invisible(cp)]
+    if hidden:
+        text = text.translate(dict.fromkeys(hidden))
+    marks = [cp for cp in present.difference(hidden) if _is_mark(cp)]
+    if marks:
+        mark = "[" + "".join(re.escape(chr(cp)) for cp in marks) + "]"
+        text = re.sub(f"({mark}{{2}}){mark}+", r"\1", text)
+    return text
 
 
-def _readable(text: str) -> str:
-    """NFKC (look-alike characters to plain ones) and no invisible characters."""
-    return strip_invisible(unicodedata.normalize("NFKC", text))
+def _readable(text: str, cut: int | None = None) -> str:
+    """NFKC (look-alike characters to plain ones) and no invisible characters, of the first
+    `cut` characters. The normalised text is cut again: NFKC can make a character 18 (U+FDFA)."""
+    return strip_invisible(unicodedata.normalize("NFKC", text[:cut])[:cut])
 
 
 def precut(limit: int) -> int:
@@ -107,9 +103,10 @@ def plain_text(body: Any, limit: int | None = None) -> str:
     """Markdown/HTML post body to one line of plain text. With `limit`, only the start of the
     body that can matter for a text of that length is cleaned."""
     text = body if isinstance(body, str) else ""
-    if limit is not None:
-        text = text[: precut(limit)]
-    text = _readable(text)
+    text = _readable(text, None if limit is None else precut(limit))
+    # Before the link and URL patterns: "ht**tps://x" or "java``script:" must not become a
+    # scheme only once the marks are gone.
+    text = _MD_INLINE.sub("", text)
     text = _LINK_DEF.sub(" ", text)
     text = _IMAGE.sub(" ", text)
     text = _LINK.sub(r"\1", text)
@@ -117,7 +114,6 @@ def plain_text(body: Any, limit: int | None = None) -> str:
     text = _URL.sub(" ", text)
     text = _TAG.sub(" ", text)
     text = _MD_BLOCK.sub(" ", text)
-    text = _MD_INLINE.sub("", text)
     return _SPACE.sub(" ", text).strip()
 
 
@@ -150,7 +146,7 @@ def clean_title(title: Any) -> str | None:
     markdown-rendering client would otherwise load an image or show a link from a title)."""
     if not isinstance(title, str) or not title:
         return None
-    text = _readable(title[: TITLE_CHARS * 4])
+    text = _MD_INLINE.sub("", _readable(title, TITLE_CHARS * 4))
     text = _IMAGE.sub(" ", text)
     text = _LINK.sub(r"\1", text)
     text = _URL.sub(" ", text)
