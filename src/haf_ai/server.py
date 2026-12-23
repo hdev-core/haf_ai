@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import math
 import secrets
 import time
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any, TypeGuard
@@ -288,6 +290,8 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
     similar_cache = TTLCache(settings.cache_ttl_s, settings.cache_max_entries)
     breaker = CircuitBreaker(trip_clients=settings.breaker_clients)
     threads_in_flight = asyncio.Semaphore(THREADS_IN_FLIGHT)
+    # Its own workers, not the default pool the resolver (web.py) also uses.
+    cleaner = ThreadPoolExecutor(max_workers=THREADS_IN_FLIGHT, thread_name_prefix="haf-ai-clean")
 
     async def probe() -> None:
         _cacheable(await up.hivesense_get(  # the answer must have the shape users' searches need
@@ -325,21 +329,39 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
         max_replies = _bounded(max_replies, 0, 200, "max_replies")
         reply_chars = _bounded(reply_chars, 50, 2000, "reply_chars")
         params = with_observer({"author": author, "permlink": permlink})
-        async with threads_in_flight:
+        await threads_in_flight.acquire()
+        handed_off = False
+        try:
             result = await up.hivemind_vote_free("bridge.get_discussion", params)
             key = _key((author, permlink))
             if not isinstance(result, dict) or key not in result:
                 raise HafAiError(ErrorCode.NOT_FOUND, f"no post {key}")
             if not _is(result[key], (author, permlink)):
                 raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "hivemind returned an unexpected shape")
-            return build_thread(
-                result,
-                key,
-                settings.frontend_url,
-                max_replies=max_replies,
-                reply_chars=reply_chars,
-                exclude_low_quality=exclude_low_quality,
+            # In a worker thread: cleaning a hostile thread takes up to a second of CPU, which on
+            # the event loop would stall every other request (/health included). The thread still
+            # holds the interpreter lock for each normalisation call (about 20 ms on a hostile
+            # reply), so with every worker busy the loop is slowed, not stopped.
+            work = asyncio.get_running_loop().run_in_executor(
+                cleaner,
+                functools.partial(
+                    build_thread,
+                    result,
+                    key,
+                    settings.frontend_url,
+                    max_replies=max_replies,
+                    reply_chars=reply_chars,
+                    exclude_low_quality=exclude_low_quality,
+                ),
             )
+            # A worker cannot be stopped: a cancelled call keeps its slot until the worker is done,
+            # so cancelled calls cannot pile up more cleaning than THREADS_IN_FLIGHT.
+            work.add_done_callback(lambda _: threads_in_flight.release())
+            handed_off = True
+            return await asyncio.shield(work)
+        finally:
+            if not handed_off:
+                threads_in_flight.release()
 
     add_routes(mcp)
 
