@@ -1,4 +1,5 @@
-"""HTTP mode: the MCP endpoint at /mcp, /health and /version, and the per-client rate limit.
+"""HTTP mode: the MCP endpoint at /mcp, /health, /version, the OpenAPI document at /, and the
+per-client rate limit.
 
 The limit is per client IP for everyone, as on the rest of the node (plan Appendix B, "Safety
 and identity"). The client IP is the X-Real-IP header the node's Caddy sets, trusted only from
@@ -37,6 +38,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from . import __version__
 from .config import Settings
 from .controls import CLIENT, quorum_key
+from .openapi import build_spec, encode
 
 log = logging.getLogger("haf_ai.web")
 
@@ -353,7 +355,9 @@ def git_hash() -> str:
 
 def add_routes(mcp: Any) -> None:
     """/health (liveness only: an upstream being down does not make this container unable to
-    serve, plan Appendix C) and /version (the git hash, as the other HAF apps serve it)."""
+    serve, plan Appendix C), /version (the git hash, as the other HAF apps serve it) and / (the
+    OpenAPI document haf_api_node's Swagger UI and /status-api read, see openapi.py)."""
+    spec: list[bytes] = []
 
     @mcp.custom_route("/health", methods=["GET"], include_in_schema=False)
     async def health(_request: Request) -> Response:
@@ -362,6 +366,13 @@ def add_routes(mcp: Any) -> None:
     @mcp.custom_route("/version", methods=["GET"], include_in_schema=False)
     async def version(_request: Request) -> Response:
         return JSONResponse(git_hash())
+
+    @mcp.custom_route("/", methods=["GET"], include_in_schema=False)
+    async def openapi(_request: Request) -> Response:
+        # Built on the first request: the tool list does not change once the server runs.
+        if not spec:
+            spec.append(encode(build_spec(await mcp.list_tools(), git_hash())))
+        return Response(spec[0], media_type="application/json")
 
 
 def http_app(mcp: Any, settings: Settings, host: str) -> ASGIApp:

@@ -146,15 +146,43 @@ The block:
 # HAF_AI_ALLOWED_HOSTS=*      # a node serving several site names
 ```
 
+## 8. `healthchecks/`: the agent check behind the `/status-api` row
+
+`/status-api` and Swagger UI list every container labelled `io.hive.swagger.url`.
+`haf_ai.yaml` sets that label to `/haf-ai-api/`, where HAF AI serves its OpenAPI document (the
+MCP endpoint, `/health`, `/version` and one example per tool), so it gets a Swagger page and a
+status row with no other change. The row's health comes from the agent on
+`haproxy-healthchecks` at the labelled port, 7021 (HAProxy's haf-ai port, as haf_stats and
+haf_fyp use 7016 and 7017): copy `healthchecks/haf_ai.sh` from this directory to
+`healthchecks/checks/haf_ai.sh` (mode 755), then:
+
+`healthchecks/Dockerfile`, beside the other checks:
+
+```dockerfile
+COPY checks/haf_ai.sh /checks/haf_ai.sh
+```
+
+`healthchecks/docker_entrypoint.sh`, after the 7017 line (`listen 7021 /checks/haf_ai.sh` where
+the file uses the `listen` helper):
+
+```sh
+nc -lk -p 7021 -e /checks/haf_ai.sh &
+```
+
+The image is built from `healthchecks/`, so the check reaches a node only with a rebuilt
+`haproxy-healthchecks` image. Until then the row reads `unhealthy` (nothing answers on 7021);
+the app itself is unaffected. The script asks `http://haf-ai:8000/health` (`HAF_AI_HEALTH_URL`
+overrides it) and replies `up`, or `down #...` with exit 10, as the other checks do. Neither
+the loopback agent relay in `haproxy/30-proxies.cfg` (27001-27017) nor the `exposed/` range
+(7001-7017) needs 7021: they carry HAProxy's own agent checks, and the haf-ai backend uses a
+plain HTTP check.
+
 After a change to the Caddy, Varnish or HAProxy configuration, which `up -d` does not notice:
 `docker compose restart caddy varnish haproxy`.
 
 ## Not added yet
 
-- A row on `/status-api`: it lists only containers labelled `io.hive.swagger.url`, and HAF AI
-  serves no OpenAPI document. A health-agent script (`healthchecks/checks/haf_ai.sh`, port 27021)
-  can come with it; the agent relay (`haproxy/30-proxies.cfg`, 127.0.0.1:27001-27017) and
-  `exposed/haproxy.exposed.yaml` (7001-7017) would both need widening for that port.
+- A line in `scripts/stack_status.sh`.
 - The version page (`version-display`) links a commit as `<image.source>/-/commit/<revision>`,
   a GitLab URL shape: with the image's source on GitHub that link does not resolve until the
   app moves to GitLab.

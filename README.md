@@ -158,6 +158,10 @@ haf-ai                                      # stdio (Claude Desktop / Claude Cod
 haf-ai --http --host 127.0.0.1 --port 8000  # Streamable HTTP at /mcp (stateless, JSON), /health, /version
 ```
 
+In HTTP mode `GET /` returns an OpenAPI 3.1 document of the endpoint, built from the tool list
+(one example request per tool). haf_api_node's Swagger UI and `/status-api` read it through the
+module's `io.hive.swagger.url` label (`deploy/haf_api_node/`, step 8).
+
 Claude Code: `claude mcp add haf-ai -- <path>/.venv/Scripts/haf-ai`
 
 Docker:

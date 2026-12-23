@@ -22,6 +22,15 @@ services:
     image: ${HAF_AI_IMAGE:-${HIVE_API_NODE_REGISTRY:-registry.hive.blog}/haf_ai}:${HAF_AI_VERSION:-${HIVE_API_NODE_VERSION}}
     profiles:
       - haf-ai
+    labels:
+      # /status-api and Swagger UI list every container carrying io.hive.swagger.url, and
+      # Swagger UI loads that URL as an OpenAPI document: HAF AI serves one at / (see
+      # src/haf_ai/openapi.py). The healthcheck port is this module's agent on
+      # haproxy-healthchecks (README step 8); without it the row reads unhealthy.
+      - "io.hive.swagger.url=/haf-ai-api/"
+      - "io.hive.swagger.name=HAF AI (MCP)"
+      - "io.hive.swagger.order=11"
+      - "io.hive.healthcheck.port=7021"
     environment:
       # Upstreams on the node's internal network (HAProxy; HiveSense's API with its
       # /hivesense-api prefix stripped, as Varnish strips it).
