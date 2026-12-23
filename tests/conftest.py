@@ -44,7 +44,7 @@ def settings(**overrides: Any) -> Settings:
         haf_stats_url=f"{NODE}/haf-stats-api",
         observer="",
         timeout_s=5.0,
-        search_timeout_s=5.0,
+        search_timeout_s=15.0,  # the default: room for the recent-window search
         search_slots=2,
         search_queue_s=0.2,
         cache_ttl_s=600.0,

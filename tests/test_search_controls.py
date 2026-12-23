@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
-from haf_ai import server
+from haf_ai import server, web
 from haf_ai.controls import PROBE_RETRY_S, CircuitBreaker, InFlightBudget, SearchRunner
 from haf_ai.errors import ErrorCode, HafAiError
 
@@ -661,13 +661,86 @@ def test_outcomes_from_before_the_breaker_last_changed_do_not_count() -> None:
     assert breaker.state == "open"
 
 
-def test_busy_clients_cannot_use_the_global_reserve() -> None:
-    limits = {"rate_limit_per_min": 20, "global_rate_limit_per_min": 10}
+@pytest.mark.parametrize("per_client", [20, 0])
+def test_busy_clients_cannot_use_the_global_reserve(monkeypatch, per_client) -> None:
+    monkeypatch.setattr(web, "LIGHT_CALLS_PER_MIN", 3.0)
+    limits = {"rate_limit_per_min": per_client, "global_rate_limit_per_min": 10}
     heavy = {"X-Real-IP": "198.51.100.1"}
     with make_client(FakeNode(), **PROXY, **limits) as client:
         codes = [code_of(search(client, i, f"h{i}", heavy)) for i in range(10)]
         light = code_of(search(client, 99, "light", {"X-Real-IP": "198.51.100.2"}))
-    # 10 global tokens, 2 of them reserved: the heavy client is light (5 of its 20) for its
-    # first 5 calls, then stops at the reserve; a light client still gets in.
-    assert codes[:8] == ["ok"] * 8 and "rate_limited" in codes[8:]
+    # 10 global tokens, 2 of them reserved: the busy client is light for its first 3 calls,
+    # then stops at the reserve; a light client still gets in, with or without a per-client limit.
+    assert codes[:8] == ["ok"] * 8 and set(codes[8:]) == {"rate_limited"}
     assert light == "ok"
+
+
+def test_a_client_pacing_just_under_its_limit_is_not_light() -> None:
+    clock = Clock()
+    recent = web.RecentCalls(clock)
+    for _ in range(600):  # one call every 1.05 s for ten minutes: under a 60/min bucket
+        rate = recent.add("198.51.100.1")
+        clock.now += 1.05
+    assert rate > 50 > web.LIGHT_CALLS_PER_MIN
+    for _ in range(20):  # four a minute stays light
+        rate = recent.add("198.51.100.2")
+        clock.now += 15
+    assert rate < web.LIGHT_CALLS_PER_MIN
+
+
+def test_ipv6_clients_share_one_recent_rate_per_48() -> None:
+    clock = Clock()
+    recent = web.RecentCalls(clock)
+    rates = [recent.add(f"2001:db8:1:{i}::/64") for i in range(20)]
+    assert rates[-1] > web.LIGHT_CALLS_PER_MIN
+    assert recent.add("2001:db8:2::/64") <= web.LIGHT_CALLS_PER_MIN
+
+
+def test_outcomes_of_searches_started_while_open_do_not_count_after_it_closes() -> None:
+    clock = Clock()
+    breaker = opened(clock, reset_s=60)
+    started = breaker.epoch  # while open
+    clock.now += 60
+    breaker.start_probe()
+    breaker.end_probe("ok", elapsed_s=1)
+    for client in "cde":
+        breaker.record(client, ok=False, elapsed_s=1, epoch=started)
+    assert breaker.state == "closed"
+
+
+def test_a_stale_success_does_not_clear_the_current_failures() -> None:
+    clock = Clock()
+    breaker = opened(clock, reset_s=60)
+    old = breaker.epoch
+    clock.now += 60
+    breaker.start_probe()
+    breaker.end_probe("ok", elapsed_s=1)
+    breaker.record("c", ok=False, elapsed_s=1, epoch=breaker.epoch)
+    breaker.record("z", ok=True, elapsed_s=1, epoch=old)  # began before the close
+    breaker.record("d", ok=False, elapsed_s=1, epoch=breaker.epoch)
+    assert breaker.state == "open"
+
+
+async def test_the_runner_charges_a_search_to_the_epoch_it_started_in() -> None:
+    clock = Clock()
+    breaker = CircuitBreaker(trip_clients=2, reset_s=60, clock=clock)
+    runner = SearchRunner(breaker, InFlightBudget(slots=2, queue_s=0.1), wait_s=5)
+    gate = asyncio.Event()
+
+    async def failing() -> Any:
+        await gate.wait()
+        raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "down")
+
+    task = asyncio.create_task(as_client("x", runner.run("k", failing, lambda r: None)))
+    await asyncio.sleep(0.01)
+    breaker.record("a", ok=False, elapsed_s=1)
+    breaker.record("b", ok=False, elapsed_s=1)  # opens
+    clock.now += 60
+    breaker.start_probe()
+    breaker.end_probe("ok", elapsed_s=1)  # closes
+    gate.set()
+    with pytest.raises(HafAiError):
+        await task
+    breaker.record("y", ok=False, elapsed_s=1)
+    # x's failure began before the breaker changed: only y counts, one client is no quorum.
+    assert breaker.state == "closed"

@@ -199,7 +199,7 @@ async def test_an_end_past_now_is_left_open(make_server, node) -> None:
     assert "to-block" not in node.raw_search_params[0]
 
 
-async def test_one_ranged_search_at_a_time(make_server, node) -> None:
+async def test_ranged_searches_of_different_clients_run_side_by_side(make_server, node) -> None:
     srv = make_server()
     node.ranged_search = []
     node.ranged_search_delay_s = 0.3
@@ -210,10 +210,60 @@ async def test_one_ranged_search_at_a_time(make_server, node) -> None:
     first = asyncio.create_task(ranged("a", "one"))
     await asyncio.sleep(0.1)
     second = await ranged("b", "two")
-    plain = await as_client("c", srv.call_tool("search_posts", {"query": "three"}))
-    assert not (await first).is_error
-    assert error_code(second) == "busy" and not plain.is_error
+    assert not (await first).is_error and not second.is_error
     assert payload(await srv.call_tool("node_status", {}))["search_breaker"] == "closed"
+
+
+async def test_a_short_range_is_widened_to_whole_hours_only(make_server, node) -> None:
+    template = node.search[0]
+    node.ranged_search = [
+        dated(template, "inside", 0, created="2026-12-20T10:30:00"),
+        dated(template, "before", 0, created="2026-12-20T09:15:00"),
+    ]
+    async with Client(make_server()) as client:
+        out = payload(await client.call_tool(
+            "search_posts", {"query": "a", "since": "2026-12-20T09:30:00", "until": "2026-12-20T11:10:00"}
+        ))
+    assert authors(out) == ["inside"]
+    assert node.raw_search_params[0]["from-block"] == "2026-12-20 09:00:00"
+    assert node.raw_search_params[0]["to-block"] == "2026-12-20 12:00:00"
+
+
+async def test_a_range_of_a_week_is_widened_to_whole_days(make_server, node) -> None:
+    node.ranged_search = []
+    async with Client(make_server()) as client:
+        await client.call_tool(
+            "search_posts", {"query": "a", "since": "2026-12-01T09:30:00", "until": "2026-12-08T09:30:00"}
+        )
+    assert node.raw_search_params[0]["from-block"] == "2026-12-01 00:00:00"
+    assert node.raw_search_params[0]["to-block"] == "2026-12-09 00:00:00"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"since": "2026-12-25", "until": "2026-12-30"},  # both after now
+        {"until": "0001-01-02"},  # the default start is before year 1
+        {"since": "2026-12-01", "until": "9999-12-31T23:59:59"},
+        {"since": "2026-12-01T00:00:00Z", "until": "9999-12-31"},
+    ],
+)
+async def test_future_and_out_of_range_dates_are_invalid_arguments(make_server, node, args) -> None:
+    async with Client(make_server()) as client:
+        result = await client.call_tool("search_posts", {"query": "a", **args})
+    assert error_code(result) == "invalid_argument" and node.calls.count(SEARCH) == 0
+
+
+async def test_a_far_until_counts_the_span_up_to_now(make_server, node) -> None:
+    node.ranged_search = []
+    async with Client(make_server()) as client:
+        short = payload(await client.call_tool(
+            "search_posts", {"query": "a", "since": "2026-12-20", "until": "2027-06-01"}
+        ))
+        alone = payload(await client.call_tool("search_posts", {"query": "b", "until": "2027-06-01"}))
+    assert short["since"] == "2026-12-20T00:00:00Z" and "to-block" not in node.raw_search_params[0]
+    # until alone starts 92 days before now, not before until.
+    assert alone["since"] == "2026-09-21T12:00:00Z"
 
 
 async def test_sort_recent_lists_newest_first_from_the_same_cache_entry(make_server, node) -> None:
@@ -271,7 +321,7 @@ async def test_a_bare_until_date_includes_that_day(make_server, node) -> None:
     assert node.raw_search_params[0]["to-block"] == "2026-12-02 00:00:00"
 
 
-@pytest.mark.parametrize("until", ["20261201", "2026-W49-2"])
+@pytest.mark.parametrize("until", ["20261201", "2026-W49-2", "2026-12-01Z"])
 def test_every_bare_date_form_includes_that_day(until: str) -> None:
     assert server._when(until, "until", day_end=True) == datetime(2026, 12, 2, tzinfo=UTC)
     assert server._when("2026-12-01T00:00:00", "until", day_end=True) == datetime(2026, 12, 1, tzinfo=UTC)
@@ -312,7 +362,7 @@ async def test_no_recent_search_without_time_left_in_the_callers_wait(make_serve
     template = node.search[0]
     node.search = [dated(template, "old", 2000)]
     node.ranged_search = [dated(template, "fresh", 3)]
-    async with Client(make_server(search_timeout_s=server.RECENT_MIN_LEFT_S + 0.5)) as client:
+    async with Client(make_server(search_timeout_s=server.RECENT_TIMEOUT_S + 0.5)) as client:
         out = payload(await client.call_tool("search_posts", {"query": "x"}))
     assert authors(out) == ["old"] and node.calls.count(SEARCH) == 1
 
