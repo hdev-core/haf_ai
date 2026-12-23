@@ -13,6 +13,7 @@ import json
 import re
 import sys
 import unicodedata
+from collections.abc import Callable
 from typing import Any, TypeGuard
 from urllib.parse import quote
 
@@ -97,6 +98,18 @@ def _is_mark(cp: int) -> bool:
     return unicodedata.category(chr(cp)) == "Mn"
 
 
+@functools.lru_cache(maxsize=65_536)
+def _is_non_starter(cp: int) -> bool:
+    """Whether NFKC turns the character into combining marks only (combining class above 0):
+    marks NFKC puts in order. Not only Mn: U+1D165 is Mc, U+FF9E a letter until NFKC."""
+    ch = chr(cp)
+    if unicodedata.combining(ch):
+        return True
+    if not unicodedata.decomposition(ch):
+        return False
+    return all(unicodedata.combining(c) for c in unicodedata.normalize("NFKD", ch))
+
+
 def strip_invisible(text: str) -> str:
     """Invisible characters removed, and more than two combining marks in a row cut to two
     (more only stack glyphs: "Zalgo" text).
@@ -108,33 +121,37 @@ def strip_invisible(text: str) -> str:
     hidden = [cp for cp in present if _is_invisible(cp)]
     if hidden:
         text = text.translate(dict.fromkeys(hidden))
-    kept = sorted(present.difference(hidden))
-    ranges = _mark_ranges(kept)
+    return _cap_mark_runs(text, 2, sorted(present.difference(hidden)))
+
+
+def _cap_mark_runs(text: str, keep: int, points: list[int], kind: Callable[[int], bool] = _is_mark) -> str:
+    """Runs of more than `keep` marks (characters `kind` accepts) cut to `keep`; `points`: the
+    sorted characters of `text`."""
+    ranges = _mark_ranges(points, kind)
     if len(ranges) > MARK_RANGES_MAX:
-        text = _every_mark_stack().sub(r"\1", text)
-    elif ranges:
+        return _every_mark_stack(keep, kind).sub(r"\1", text)
+    if ranges:
         mark = "[" + "".join(ranges) + "]"
-        text = re.sub(f"({mark}{{2}}){mark}+", r"\1", text)
+        return re.sub(f"({mark}{{{keep}}}){mark}+", r"\1", text)
     return text
 
 
 @functools.cache
-def _every_mark_stack() -> re.Pattern[str]:
+def _every_mark_stack(keep: int, kind: Callable[[int], bool]) -> re.Pattern[str]:
     """The stack pattern over every mark, for texts whose marks make too many ranges of their
-    own; built on first use (about half a second), not at import."""
-    ranges = _mark_ranges(list(range(sys.maxunicode + 1)))
-    mark = "[" + "".join(ranges) + "]"
-    return re.compile(f"({mark}{{2}}){mark}+")
+    own; built on first use, not at import (about half a second)."""
+    mark = "[" + "".join(_mark_ranges(list(range(sys.maxunicode + 1)), kind)) + "]"
+    return re.compile(f"({mark}{{{keep}}}){mark}+")
 
 
-def _mark_ranges(points: list[int]) -> list[str]:
+def _mark_ranges(points: list[int], kind: Callable[[int], bool]) -> list[str]:
     """The marks among `points` (the sorted characters of a text) as regex class ranges. A
     range may span characters the text does not hold, so marks with no other character of the
     text between them are one range: a class of a thousand single marks is matched slowly."""
     out: list[str] = []
     run: list[int] = []
     for cp in points + [-1]:
-        if cp >= 0 and _is_mark(cp):
+        if cp >= 0 and kind(cp):
             run.append(cp)
         elif run:
             first, last = re.escape(chr(run[0])), re.escape(chr(run[-1]))
@@ -143,13 +160,71 @@ def _mark_ranges(points: list[int]) -> list[str]:
     return out
 
 
+# Marks kept per run before NFKC: NFKC orders a run in quadratic time.
+MARKS_BEFORE_NFKC = 16
+# Characters normalised per NFKC call: one call over 17,000 x U+FDFA (306,000 characters out)
+# held the interpreter lock 92 ms, stalling every other request. A chunk with no safe split
+# point grows to at most NFKC_CHUNK_MAX, then is split anyway: only text of nothing but
+# joining characters and marks has none.
+NFKC_CHUNK = 1024
+NFKC_CHUNK_MAX = 4 * NFKC_CHUNK
+
+
 def _normalised(text: str, cut: int | None = None) -> tuple[str, bool]:
     """HTML character references decoded ("https&#58;//", "&#8203;": a renderer would decode
     them), then NFKC (look-alike characters to plain ones) and no invisible characters, of the
     first `cut` characters. The normalised text is cut again: NFKC can make a character 18
     (U+FDFA). Also whether either cut dropped text."""
-    norm = unicodedata.normalize("NFKC", html.unescape(text[:cut]))
-    return strip_invisible(norm[:cut]), cut is not None and (len(text) > cut or len(norm) > cut)
+    start = html.unescape(text[:cut])
+    # NFKC puts each run of marks in order in quadratic time (17,000 alternating marks: 200 ms
+    # holding the interpreter lock); strip_invisible keeps two Mn of a run anyway. A run over
+    # 16 is cut before NFKC sorts it, so the two kept can differ from those of the whole run.
+    start = _cap_mark_runs(start, MARKS_BEFORE_NFKC, sorted({ord(c) for c in start}), _is_non_starter)
+    if cut is None:
+        return strip_invisible(unicodedata.normalize("NFKC", start)), False
+    norm, longer = _nfkc_start(start, cut)
+    return strip_invisible(norm), len(text) > cut or longer
+
+
+def _nfkc_start(text: str, cut: int) -> tuple[str, bool]:
+    """unicodedata.normalize("NFKC", text)[:cut], and whether the whole normalised text is
+    longer than `cut`, normalising chunk by chunk only until `cut` characters are out. Exact
+    except where a chunk is split at NFKC_CHUNK_MAX: there a join or a mark order across the
+    split may be missed."""
+    parts, size, start = [], 0, 0
+    while start < len(text) and size <= cut:
+        end = min(start + NFKC_CHUNK, len(text))
+        while end < len(text) and end - start < NFKC_CHUNK_MAX and not _starts_fresh(text[end]):
+            end += 1
+        piece = unicodedata.normalize("NFKC", text[start:end])
+        parts.append(piece)
+        size += len(piece)
+        start = end
+    return "".join(parts)[:cut], size > cut
+
+
+@functools.cache
+def _joins_back() -> frozenset[str]:
+    """Characters NFKC can join to the character before them: the second of each canonical
+    composition pair, and the Hangul final consonants (composed by rule, not by table)."""
+    out = {chr(cp) for cp in range(0x11A8, 0x11C3)}
+    for cp in range(sys.maxunicode + 1):
+        parts = unicodedata.decomposition(chr(cp)).split()
+        if len(parts) == 2 and not parts[0].startswith("<"):
+            out.add(chr(int(parts[1], 16)))
+    return frozenset(out)
+
+
+@functools.lru_cache(maxsize=4096)
+def _starts_fresh(ch: str) -> bool:
+    """Whether NFKC can be split just before `ch`, the two sides normalised apart: nothing
+    before it is reordered past it or joined to it (a starter that joins nothing backwards),
+    and a starter blocks any join across it."""
+    first = unicodedata.normalize("NFKD", ch)[:1]
+    joins = _joins_back()
+    return (
+        unicodedata.combining(ch) == 0 and unicodedata.combining(first) == 0 and ch not in joins and first not in joins
+    )
 
 
 def _readable(text: str, cut: int | None = None) -> str:

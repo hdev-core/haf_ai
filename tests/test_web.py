@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import httpx
@@ -189,3 +190,63 @@ def test_a_declared_oversized_body_is_refused_unread() -> None:
     }
     asyncio.run(RateLimitMiddleware(app, RateLimiter(60), ())(scope, receive, send))
     assert sent[0]["status"] == 413
+
+
+MODERN = {
+    **HEADERS,
+    "MCP-Protocol-Version": "2026-07-28",
+    "Mcp-Method": "tools/call",
+    "Mcp-Name": "get_discussion",
+}
+
+
+@pytest.mark.parametrize("hang_up", [True, False])
+async def test_a_call_stops_when_its_client_disconnects(hang_up: bool) -> None:
+    # The handler is cancelled, so its upstream fetch and its slots are given back, instead of
+    # running to the end for nobody.
+    fetching, fetch_cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def slow_node(_request: httpx.Request) -> httpx.Response:
+        fetching.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            fetch_cancelled.set()
+            raise
+        return httpx.Response(500)
+
+    s = settings()
+    server = build_server(s, Upstreams(s, httpx.AsyncClient(transport=httpx.MockTransport(slow_node))))
+    app = http_app(server, s, "0.0.0.0")
+    meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}
+    arguments = {"author": ROOT[0], "permlink": ROOT[1]}
+    params = {"name": "get_discussion", "arguments": arguments, "_meta": meta}
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}).encode()
+    gone = asyncio.Event()
+    inbox = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive() -> dict[str, Any]:
+        if inbox:
+            return inbox.pop(0)
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    sent: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http", "http_version": "1.1", "method": "POST", "scheme": "http", "path": "/mcp", "raw_path": b"/mcp",
+        "root_path": "", "query_string": b"", "server": ("testserver", 80), "client": ("203.0.113.5", 50000),
+        "headers": [(k.lower().encode(), v.encode()) for k, v in {**MODERN, "Host": "testserver"}.items()],
+    }
+    async with server.session_manager.run():
+        call = asyncio.create_task(app(scope, receive, send))
+        await asyncio.wait_for(fetching.wait(), 5)
+        if hang_up:
+            gone.set()
+        else:
+            release.set()
+        await asyncio.wait_for(call, 5)
+    assert fetch_cancelled.is_set() == hang_up

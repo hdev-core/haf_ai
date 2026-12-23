@@ -70,7 +70,8 @@ the one local user in stdio mode.
   counts toward the 10 s slow limit
   below; a failed second request costs only the recent posts. A node that refuses the date filter
   is not asked for the window again for an hour.
-- In HTTP mode, each client may search 10 times a minute, within its 60 tool calls a minute;
+- In HTTP mode, each client may call `search_posts` and `similar_posts` 10 times a minute
+  together, within its 60 tool calls a minute;
   all clients together make at most 600 tool calls a minute. The last 20% of those are kept for
   light clients: those whose recent rate of tool calls, refused ones included, is at most 15 a
   minute (a count decaying over a minute; IPv6 clients per /48), whatever the per-client limit.
@@ -141,7 +142,7 @@ Unset and empty both mean the default. An upstream is switched off with `off`.
 | `HAF_AI_TRUSTED_PROXIES` | empty (addresses, CIDR ranges or host names whose `X-Real-IP` names the client; their requests without a valid header share one bucket) |
 | `HAF_AI_ALLOWED_HOSTS` / `HAF_AI_ALLOWED_ORIGINS` | empty (Host and Origin values `/mcp` accepts; empty checks them only on a loopback bind; `*` turns the check off) |
 | `HAF_AI_GLOBAL_RATE_LIMIT_PER_MIN` | `600` tool calls per minute from all clients together (`0`: none) |
-| `HAF_AI_SEARCH_RATE_LIMIT_PER_MIN` | `10` `search_posts` calls per client per minute in HTTP mode (`0`: only the general limit) |
+| `HAF_AI_SEARCH_RATE_LIMIT_PER_MIN` | `10` `search_posts` and `similar_posts` calls together per client per minute in HTTP mode (`0`: only the general limit) |
 | `HAF_AI_BREAKER_CLIENTS` | `3` distinct clients whose searches must fail or be slow before search pauses for everyone |
 | `HAF_AI_PUBLIC_URL` | empty (the node's public address, shown by `node_status`) |
 | `HAF_AI_LOG_LEVEL` | `INFO` |

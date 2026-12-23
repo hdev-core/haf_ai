@@ -9,12 +9,12 @@ block one host is usually given.
 - Requests from a trusted proxy without a valid header share one bucket (logged once): they
   cannot be told apart, and serving them unmetered would let anything behind the proxy that
   drops the header skip the limit.
-Only tools/call requests are charged, search_posts also against its own stricter per-client
-limit; the bucket is also the client the search controls count (controls.CLIENT). The global
-limit keeps a reserve for light clients: a few busy addresses cannot use it all up for everyone
-(GLOBAL_RESERVE_SHARE, RecentCalls). An exhausted bucket answers a tool result with the `rate_limited`
-code, not an HTTP error, so the agent can read it. Every POST body is capped at
-MAX_BODY_BYTES: a tool call is a few hundred bytes.
+Only tools/call requests are charged, the HiveSense tools (SEARCH_TOOLS) also against their own
+stricter per-client limit; the bucket is also the client the search controls count
+(controls.CLIENT). The global limit keeps a reserve for light clients: a few busy addresses
+cannot use it all up for everyone (GLOBAL_RESERVE_SHARE, RecentCalls). An exhausted bucket
+answers a tool result with the `rate_limited` code, not an HTTP error, so the agent can read it.
+Every POST body is capped at MAX_BODY_BYTES: a tool call is a few hundred bytes.
 """
 
 from __future__ import annotations
@@ -50,6 +50,8 @@ RESOLVE_MISS_S = 5.0
 # How long a request body may take to arrive.
 BODY_TIMEOUT_S = 10.0
 GLOBAL_BUCKET = "*"
+# Each asks HiveSense for a vector search on the database shared with live human search.
+SEARCH_TOOLS = frozenset({"search_posts", "similar_posts"})
 # The last share of the global bucket is kept for light clients: ten addresses at the per-client
 # limit use 600 calls a minute, the whole default global limit, and would otherwise lock every
 # other client out. A client is light while its recent rate of tool calls (RecentCalls, every
@@ -325,7 +327,9 @@ class RateLimitMiddleware:
             log.warning("a trusted proxy sent no valid X-Real-IP; such requests share one rate-limit bucket")
             self._warned_no_header = True
         params = message.get("params")
-        search = isinstance(params, dict) and params.get("name") == "search_posts"
+        name = params.get("name") if isinstance(params, dict) else None
+        # A list or object name would raise in the set test and be served unmetered.
+        search = isinstance(name, str) and name in SEARCH_TOOLS
         heavy = self.recent.add(bucket) > LIGHT_CALLS_PER_MIN
         checks = [(self.limiter, bucket, "tool calls")]
         if search and self.search_limiter is not None:
@@ -375,7 +379,15 @@ def http_app(mcp: Any, settings: Settings, host: str) -> ASGIApp:
             allowed_hosts=list(settings.allowed_hosts),
             allowed_origins=list(settings.allowed_origins),
         )
-    app = mcp.streamable_http_app(stateless_http=True, json_response=True, transport_security=security, host=host)
+    # A client that hangs up cancels its call (2026-07-28 requests; the SDK runs legacy ones to
+    # the end), so the upstream fetch and its slots are not spent on a reply nobody reads.
+    app = mcp.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        json_cancel_on_disconnect=True,
+        transport_security=security,
+        host=host,
+    )
     return RateLimitMiddleware(
         app,
         RateLimiter(settings.rate_limit_per_min),
