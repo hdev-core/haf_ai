@@ -140,7 +140,7 @@ Unset and empty both mean the default. An upstream is switched off with `off`.
 | `HAF_AI_CACHE_TTL_S` / `HAF_AI_CACHE_MAX_ENTRIES` | `600` / `200` |
 | `HAF_AI_RATE_LIMIT_PER_MIN` | `60` tool calls per client (an IPv6 client: per /64) per minute in HTTP mode (`0`: no limit). Request bodies over 64 KiB are refused (413) |
 | `HAF_AI_TRUSTED_PROXIES` | empty (addresses, CIDR ranges or host names whose `X-Real-IP` names the client; their requests without a valid header share one bucket) |
-| `HAF_AI_ALLOWED_HOSTS` / `HAF_AI_ALLOWED_ORIGINS` | empty (Host and Origin values `/mcp` accepts; empty checks them only on a loopback bind; `*` turns the check off) |
+| `HAF_AI_ALLOWED_HOSTS` / `HAF_AI_ALLOWED_ORIGINS` | empty (Host and Origin values `/mcp` accepts. Host: empty or `*` does not check it. Origin: checked whenever a request carries one, so empty refuses every browser request (agents send none); only `*` turns it off. A loopback bind with neither set uses `localhost` lists) |
 | `HAF_AI_GLOBAL_RATE_LIMIT_PER_MIN` | `600` tool calls per minute from all clients together (`0`: none) |
 | `HAF_AI_SEARCH_RATE_LIMIT_PER_MIN` | `10` `search_posts` and `similar_posts` calls together per client per minute in HTTP mode (`0`: only the general limit) |
 | `HAF_AI_BREAKER_CLIENTS` | `3` distinct clients whose searches must fail or be slow before search pauses for everyone |
