@@ -375,28 +375,44 @@ def add_routes(mcp: Any) -> None:
         return Response(spec[0], media_type="application/json")
 
 
+LOOPBACK_BINDS = ("127.0.0.1", "localhost", "::1")
+# The SDK's own lists for a loopback bind, used when the operator sets none.
+LOOPBACK_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
+LOOPBACK_ORIGINS = ("http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*")
+
+
+def transport_security(settings: Settings, host: str) -> TransportSecuritySettings:
+    """The MCP spec's DNS-rebinding rule, as two independent checks.
+
+    Host: checked against HAF_AI_ALLOWED_HOSTS; `*` or an empty list turns it off (a proxy in
+    front, such as the node's Caddy, admits only its own site names). Origin: checked against
+    HAF_AI_ALLOWED_ORIGINS whenever a request carries one, so with an empty list every browser
+    request is refused while agents and servers, which send no Origin, are not affected. Only
+    a list containing `*` turns it off. Without the Origin check, any web page could spend the
+    server's tool calls through its visitors' browsers. On a loopback bind, each empty list is
+    replaced by the SDK's loopback list."""
+    hosts, origins = settings.allowed_hosts, settings.allowed_origins
+    if host in LOOPBACK_BINDS:
+        hosts, origins = hosts or LOOPBACK_HOSTS, origins or LOOPBACK_ORIGINS
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        validate_host=bool(hosts) and "*" not in hosts,
+        allowed_hosts=list(hosts),
+        validate_origin="*" not in origins,
+        allowed_origins=list(origins),
+    )
+
+
 def http_app(mcp: Any, settings: Settings, host: str) -> ASGIApp:
     """The Streamable HTTP app (stateless, plain JSON, no SSE: plan Appendix C) behind the
-    rate limit. With HAF_AI_ALLOWED_HOSTS set, Host and Origin are checked against the lists
-    (the MCP spec's DNS-rebinding rule); `*` turns the check off; unset, the SDK checks them
-    only on a loopback bind."""
-    security = None
-    if settings.allowed_hosts == ("*",):
-        # The node's Caddy admits only its own site names; Host is not checked again here.
-        security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
-    elif settings.allowed_hosts:
-        security = TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=list(settings.allowed_hosts),
-            allowed_origins=list(settings.allowed_origins),
-        )
+    rate limit, with the Host and Origin checks of transport_security()."""
     # A client that hangs up cancels its call (2026-07-28 requests; the SDK runs legacy ones to
     # the end), so the upstream fetch and its slots are not spent on a reply nobody reads.
     app = mcp.streamable_http_app(
         stateless_http=True,
         json_response=True,
         json_cancel_on_disconnect=True,
-        transport_security=security,
+        transport_security=transport_security(settings, host),
         host=host,
     )
     return RateLimitMiddleware(

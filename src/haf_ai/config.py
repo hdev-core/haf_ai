@@ -50,8 +50,8 @@ class Settings:
     # HAProxy); comma-separated addresses or CIDR ranges.
     trusted_proxies: tuple[str, ...]
     # Host and Origin values HTTP mode accepts (comma-separated; a `host:*` entry matches any
-    # port). Empty: the MCP SDK's default, which checks them only on a loopback bind. `*`: no
-    # check, for a node whose Caddy already admits only its own site names.
+    # port). See web.transport_security: an empty or `*` host list skips the Host check; Origin
+    # is checked whenever a request has one, unless the list contains `*`.
     allowed_hosts: tuple[str, ...] = ()
     allowed_origins: tuple[str, ...] = ()
     log_level: str = "INFO"

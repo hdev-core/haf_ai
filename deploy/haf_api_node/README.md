@@ -143,7 +143,7 @@ The block:
 # HAF_AI_RATE_LIMIT_PER_MIN=60
 # HAF_AI_SEARCH_RATE_LIMIT_PER_MIN=10
 # HAF_AI_BREAKER_CLIENTS=3   # distinct clients with bad searches before search pauses for all
-# HAF_AI_ALLOWED_HOSTS=       # a node with several sites: each name, and each name:*
+# HAF_AI_ALLOWED_HOSTS=       # a node with several sites: each name, and each name:* (or *)
 # HAF_AI_ALLOWED_ORIGINS=     # ... and each https://<name> (Swagger UI's "Try it out")
 # HAF_AI_HEALTHCHECK_PORT=    # 7021 once haproxy-healthchecks carries checks/haf_ai.sh
 ```

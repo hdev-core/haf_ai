@@ -60,13 +60,15 @@ services:
       # recreated container gets a new address.
       HAF_AI_TRUSTED_PROXIES: ${HAF_AI_TRUSTED_PROXIES:-haproxy}
       # The Host headers /mcp accepts (MCP's DNS-rebinding rule). A node serving several site
-      # names (CADDY_SITES) lists them all, and their origins below. Not `*`: it turns off the
-      # Origin check too, and Caddy answers every CORS preflight, so any web page could then
-      # spend this node's tool calls through its visitors' browsers.
+      # names (CADDY_SITES) lists them all, or sets `*`: Caddy already admits only its sites
+      # (haf-ai publishes no port, so every request comes through it).
+      # `*` turns off the Host check only; Origin is still checked (below).
       HAF_AI_ALLOWED_HOSTS: ${HAF_AI_ALLOWED_HOSTS:-${PUBLIC_HOSTNAME},${PUBLIC_HOSTNAME}:*,haf-ai:*,localhost:*,127.0.0.1:*}
-      # The Origin values /mcp accepts once the Host check is on. Browsers send Origin on every
-      # POST, same-origin too, so the node's own site must be listed for Swagger UI's "Try it
-      # out"; a node with several sites lists each (https://<site>). Never `*` for this.
+      # The Origin values /mcp accepts; requests without Origin (agents, servers) always pass.
+      # Browsers send Origin on every POST, same-origin too, so the node's own site must be
+      # listed for Swagger UI's "Try it out"; a node with several sites lists each
+      # (https://<site>). Never `*`: Caddy answers every CORS preflight, so any web page could
+      # then spend this node's tool calls through its visitors' browsers.
       HAF_AI_ALLOWED_ORIGINS: ${HAF_AI_ALLOWED_ORIGINS:-https://${PUBLIC_HOSTNAME}}
       HAF_AI_LOG_LEVEL: ${HAF_AI_LOG_LEVEL:-info}
     command: ["haf-ai", "--http", "--host", "0.0.0.0", "--port", "8000"]
