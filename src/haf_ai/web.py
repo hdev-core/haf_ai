@@ -257,9 +257,12 @@ class RateLimitMiddleware:
         security: TransportSecuritySettings | None = None,
     ) -> None:
         self.app = app
-        # The MCP layer's own Host, Origin and Content-Type checks, run here first so that a
-        # request it would refuse costs no tokens: a web page whose visitors' browsers post to
-        # /mcp must not empty their buckets (or the global one) for the agents sharing them.
+        # The MCP layer's own header checks (Host, Origin, Content-Type prefix), run here first
+        # so that a request they refuse costs no tokens: a web page whose visitors' browsers post
+        # to /mcp must not empty their buckets (or the global one) for the agents sharing them.
+        # Its later refusals (strict Content-Type 415, Accept 406) still cost one, as a valid
+        # call does; a cross-site browser request never gets that far. Runs on every POST: the
+        # only POST route is /mcp, others answer 400/403/421 here instead of 404/405.
         self.security = TransportSecurityMiddleware(security) if security is not None else None
         self.limiter = limiter
         self.global_limiter = global_limiter

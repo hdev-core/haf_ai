@@ -195,19 +195,27 @@ def test_origin_is_checked_whatever_the_host_setting(
         ({"Host": "evil.example"}, 421),
     ],
 )
-def test_refused_requests_cost_no_tokens(headers: dict[str, str], status: int) -> None:
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"name": "get_discussion", "arguments": {"author": ROOT[0], "permlink": ROOT[1]}},
+        {"name": "search_posts", "arguments": {"query": "hive"}},  # the search bucket too
+    ],
+)
+def test_refused_requests_cost_no_tokens(headers: dict[str, str], status: int, params: dict[str, Any]) -> None:
     # A web page whose visitors post to /mcp must not empty the bucket of the agents sharing
     # their address, nor the global one.
-    params = {"name": "get_discussion", "arguments": {"author": ROOT[0], "permlink": ROOT[1]}}
     body = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": params})
+    good = {**HEADERS, "Host": "api.example.org"}
     with make_client(
-        FakeNode(), rate_limit_per_min=1, global_rate_limit_per_min=1, allowed_hosts=("api.example.org",)
+        FakeNode(),
+        rate_limit_per_min=1,
+        global_rate_limit_per_min=1,
+        search_rate_limit_per_min=1,
+        allowed_hosts=("api.example.org",),
     ) as client:
-        refused = [
-            client.post("/mcp", content=body, headers={**HEADERS, "Host": "api.example.org", **headers})
-            for _ in range(3)
-        ]
-        served = call(client, 1, {"Host": "api.example.org"})
+        refused = [client.post("/mcp", content=body, headers={**good, **headers}) for _ in range(3)]
+        served = client.post("/mcp", content=body, headers=good).json()
     assert [r.status_code for r in refused] == [status] * 3
     assert not is_rate_limited(served)
 
