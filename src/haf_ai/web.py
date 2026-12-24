@@ -388,9 +388,9 @@ def transport_security(settings: Settings, host: str) -> TransportSecuritySettin
     front, such as the node's Caddy, admits only its own site names). Origin: checked against
     HAF_AI_ALLOWED_ORIGINS whenever a request carries one, so with an empty list every browser
     request is refused while agents and servers, which send no Origin, are not affected. Only
-    an explicit `*` turns it off. Without the Origin check, any web page could spend the
-    server's tool calls through its visitors' browsers. A loopback bind with no lists gets the
-    SDK's loopback lists."""
+    a list containing `*` turns it off. Without the Origin check, any web page could spend the
+    server's tool calls through its visitors' browsers. On a loopback bind, each empty list is
+    replaced by the SDK's loopback list."""
     hosts, origins = settings.allowed_hosts, settings.allowed_origins
     if host in LOOPBACK_BINDS:
         hosts, origins = hosts or LOOPBACK_HOSTS, origins or LOOPBACK_ORIGINS

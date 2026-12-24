@@ -60,7 +60,8 @@ services:
       # recreated container gets a new address.
       HAF_AI_TRUSTED_PROXIES: ${HAF_AI_TRUSTED_PROXIES:-haproxy}
       # The Host headers /mcp accepts (MCP's DNS-rebinding rule). A node serving several site
-      # names (CADDY_SITES) lists them all, or sets `*`: Caddy already admits only its sites.
+      # names (CADDY_SITES) lists them all, or sets `*`: Caddy already admits only its sites
+      # (haf-ai publishes no port, so every request comes through it).
       # `*` turns off the Host check only; Origin is still checked (below).
       HAF_AI_ALLOWED_HOSTS: ${HAF_AI_ALLOWED_HOSTS:-${PUBLIC_HOSTNAME},${PUBLIC_HOSTNAME}:*,haf-ai:*,localhost:*,127.0.0.1:*}
       # The Origin values /mcp accepts; requests without Origin (agents, servers) always pass.

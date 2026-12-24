@@ -164,7 +164,7 @@ def test_allowed_hosts_star_turns_the_host_check_off() -> None:
 LIST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
 
 
-@pytest.mark.parametrize("hosts", [("*",), ()])
+@pytest.mark.parametrize("hosts", [("*",), (), ("api.example.org", "*")])
 @pytest.mark.parametrize(
     ("origins", "origin", "status"),
     [
@@ -173,6 +173,7 @@ LIST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
         (("https://api.example.org",), "https://api.example.org", 200),
         (("https://api.example.org",), "https://evil.example", 403),
         (("*",), "https://evil.example", 200),  # the operator's explicit opt-out
+        (("https://api.example.org", "*"), "https://evil.example", 200),
     ],
 )
 def test_origin_is_checked_whatever_the_host_setting(
@@ -186,17 +187,26 @@ def test_origin_is_checked_whatever_the_host_setting(
     assert resp.status_code == status
 
 
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_origin_is_checked_on_every_method(method: str) -> None:
+    with make_client(FakeNode(), allowed_hosts=("*",)) as client:
+        refused = client.request(method, "/mcp", headers={**HEADERS, "Origin": "https://evil.example"})
+        allowed = client.request(method, "/mcp", headers=HEADERS)
+    assert refused.status_code == 403 and allowed.status_code != 403
+
+
 @pytest.mark.parametrize(
-    ("headers", "status"),
+    ("hosts", "headers", "status"),
     [
-        ({"Host": "127.0.0.1:8000"}, 200),
-        ({"Host": "127.0.0.1:8000", "Origin": "http://localhost:3000"}, 200),
-        ({"Host": "evil.example"}, 421),
-        ({"Host": "127.0.0.1:8000", "Origin": "https://evil.example"}, 403),
+        ((), {"Host": "127.0.0.1:8000"}, 200),
+        ((), {"Host": "127.0.0.1:8000", "Origin": "http://localhost:3000"}, 200),
+        ((), {"Host": "evil.example"}, 421),
+        ((), {"Host": "127.0.0.1:8000", "Origin": "https://evil.example"}, 403),
+        (("*",), {"Host": "evil.example", "Origin": "http://localhost:3000"}, 200),
     ],
 )
-def test_a_loopback_bind_with_no_lists_uses_the_loopback_lists(headers: dict[str, str], status: int) -> None:
-    with make_client(FakeNode(), peer="127.0.0.1", bind="127.0.0.1") as client:
+def test_a_loopback_bind_fills_each_empty_list(hosts: tuple[str, ...], headers: dict[str, str], status: int) -> None:
+    with make_client(FakeNode(), peer="127.0.0.1", bind="127.0.0.1", allowed_hosts=hosts) as client:
         resp = client.post("/mcp", json=LIST, headers={**HEADERS, **headers})
     assert resp.status_code == status
 
