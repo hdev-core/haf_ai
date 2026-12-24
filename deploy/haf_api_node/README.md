@@ -143,18 +143,59 @@ The block:
 # HAF_AI_RATE_LIMIT_PER_MIN=60
 # HAF_AI_SEARCH_RATE_LIMIT_PER_MIN=10
 # HAF_AI_BREAKER_CLIENTS=3   # distinct clients with bad searches before search pauses for all
-# HAF_AI_ALLOWED_HOSTS=*      # a node serving several site names
+# HAF_AI_ALLOWED_HOSTS=       # a node with several sites: each name, and each name:*
+# HAF_AI_ALLOWED_ORIGINS=     # ... and each https://<name> (Swagger UI's "Try it out")
+# HAF_AI_HEALTHCHECK_PORT=    # 7021 once haproxy-healthchecks carries checks/haf_ai.sh
 ```
+
+## 8. `healthchecks/`: the agent check behind the `/status-api` row
+
+`/status-api` and Swagger UI list every container labelled `io.hive.swagger.url`.
+`haf_ai.yaml` sets that label to `/haf-ai-api/`, where HAF AI serves its OpenAPI document (the
+MCP endpoint, `/health`, `/version` and one example per tool), so it gets a Swagger page and a
+status row with no other change. Swagger UI's "Try it out" sends `Origin`, so the node's site
+must be in `HAF_AI_ALLOWED_ORIGINS` (the module's default is `https://${PUBLIC_HOSTNAME}`).
+
+The row's health comes from an agent on `haproxy-healthchecks`, at the port in the
+`io.hive.healthcheck.port` label: 7021 (HAProxy's haf-ai port, as haf_stats and haf_fyp use
+7016 and 7017). Copy `healthchecks/haf_ai.sh` from this directory to
+`healthchecks/checks/haf_ai.sh` (mode 755), then:
+
+`healthchecks/Dockerfile`, beside the other checks:
+
+```dockerfile
+COPY checks/haf_ai.sh /checks/haf_ai.sh
+```
+
+`healthchecks/docker_entrypoint.sh`, after the 7017 line:
+
+```sh
+listen 7021 /checks/haf_ai.sh
+```
+
+(On an older file without the `listen` helper: `nc -lk -p 7021 -e /checks/haf_ai.sh &`.)
+
+`healthchecks/healthcheck_healthcheck.sh`: add `7021` to the port list and raise the count
+from 12 to 13, so a listener that fails to bind marks the container unhealthy.
+
+`haproxy-healthchecks` is pulled from the registry (`haproxy.yaml` has no `build:`), so these
+edits reach a node only with an image built from them: upstream's, once this lands there, or one
+built on the node and set as that service's image. Until then leave `HAF_AI_HEALTHCHECK_PORT`
+empty: the row reads `unknown` (no port, nothing asked). With the image in place set
+`HAF_AI_HEALTHCHECK_PORT=7021`; a port no agent answers on reads `unhealthy`.
+
+The script asks `http://haf-ai:8000/health` (`HAF_AI_HEALTH_URL` overrides it) and replies `up`,
+or `down #...` with exit 10, as the other checks do. 7021 needs neither HAProxy's loopback agent
+relay (`haproxy/30-proxies.cfg`, 27001-27017) nor the `exposed/` range (agent ports published
+on the host as 27001-27017): both are for agents HAProxy itself polls, and the haf-ai backend
+uses a plain HTTP check.
 
 After a change to the Caddy, Varnish or HAProxy configuration, which `up -d` does not notice:
 `docker compose restart caddy varnish haproxy`.
 
 ## Not added yet
 
-- A row on `/status-api`: it lists only containers labelled `io.hive.swagger.url`, and HAF AI
-  serves no OpenAPI document. A health-agent script (`healthchecks/checks/haf_ai.sh`, port 27021)
-  can come with it; the agent relay (`haproxy/30-proxies.cfg`, 127.0.0.1:27001-27017) and
-  `exposed/haproxy.exposed.yaml` (7001-7017) would both need widening for that port.
+- A line in `scripts/stack_status.sh`.
 - The version page (`version-display`) links a commit as `<image.source>/-/commit/<revision>`,
   a GitLab URL shape: with the image's source on GitHub that link does not resolve until the
   app moves to GitLab.

@@ -50,6 +50,14 @@ jobs:
         with:
           dockerfile: Dockerfile
 
+  shell-lint:
+    # The scripts the module ships to a node (haf_fyp's shell-lint lane). POSIX sh: the
+    # healthchecks image runs them with busybox.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: shellcheck --shell=sh deploy/haf_api_node/healthchecks/*.sh
+
   compose-validate:
     runs-on: ubuntu-24.04
     steps:
@@ -61,7 +69,7 @@ jobs:
   docker-build:
     # Branches and merge requests build; a release tag only retags (the release job).
     if: github.ref_type != 'tag'
-    needs: [python-lint, python-tests, hadolint, compose-validate]
+    needs: [python-lint, python-tests, hadolint, shell-lint, compose-validate]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -94,7 +102,19 @@ jobs:
           curl -fsS http://127.0.0.1:18000/health
           test "$(curl -fsS http://127.0.0.1:18000/version)" = "\"${{ steps.meta.outputs.short }}\""
           test "$(docker exec smoke id -u)" = "10001"
+          # GET / is the OpenAPI document haf_api_node's Swagger UI and /status-api read.
+          curl -fsS http://127.0.0.1:18000/ | python3 -c "import json, sys; d = json.load(sys.stdin); assert d['openapi'] == '3.1.0' and '/mcp' in d['paths'], d"
+          # The /status-api agent check, in the Alpine release the healthchecks image uses (busybox
+          # wget): "up" while /health answers, "down #..." with exit 10 once the app is gone.
+          check() {
+            docker run --rm --network host -e HAF_AI_HEALTH_URL=http://127.0.0.1:18000/health \
+              -v "$PWD/deploy/haf_api_node/healthchecks/haf_ai.sh:/checks/haf_ai.sh:ro" \
+              alpine:3.22.1@sha256:4bcff63911fcb4448bd4fdacec207030997caf25e9bea4045fa6c8c44de311d1 /checks/haf_ai.sh
+          }
+          test "$(check)" = "up"
           docker rm -f smoke
+          set +e; out=$(check); rc=$?; set -e
+          echo "$out"; test "$rc" = 10; case "$out" in "down #haf_ai"*) ;; *) exit 1 ;; esac
       - name: Publish (develop only)
         if: github.event_name == 'push' && github.ref_name == 'develop'
         run: |
