@@ -4,6 +4,7 @@ module's labels and agent check that put HAF AI on /status-api."""
 from __future__ import annotations
 
 import http.server
+import json
 import os
 import shutil
 import socket
@@ -51,10 +52,11 @@ def test_the_document_covers_the_endpoint_and_every_tool(monkeypatch) -> None:
     monkeypatch.setenv("HAF_AI_GIT_HASH", "0a1b2c3d")
     document = spec()
     assert document["openapi"] == "3.1.0"
-    assert document["info"]["x-git-hash"] == "0a1b2c3d"
+    # The build's hash, as /status-api shows the image's version.
+    assert document["info"]["version"] == "0a1b2c3d"
     assert set(document["paths"]) == {"/mcp", "/health", "/version"}
-    # On the node Swagger UI must send its requests under the module's route.
-    assert document["servers"][0]["url"] == "/haf-ai-api"
+    # On the node Swagger UI must send its requests under the module's route, and only there.
+    assert [server["url"] for server in document["servers"]] == ["/haf-ai-api"]
     assert set(examples(document)) == TOOLS | {"tools_list"}
     schemas = document["components"]["schemas"]
     assert {f"{name}_arguments" for name in TOOLS} <= set(schemas)
@@ -79,6 +81,25 @@ def test_the_tools_list_example_is_answered_as_sent() -> None:
         reply = test_client.post("/mcp", json=examples(document)["tools_list"]["value"], headers=headers)
     assert reply.status_code == 200
     assert {tool["name"] for tool in reply.json()["result"]["tools"]} == TOOLS
+
+
+def test_the_tool_schemas_hold_no_refs() -> None:
+    # A "#/$defs/..." inside a copied schema would resolve against the document's root.
+    schemas = spec()["components"]["schemas"]
+    for name in TOOLS:
+        assert "$ref" not in json.dumps(schemas[f"{name}_arguments"])
+
+
+@pytest.mark.parametrize(("origin", "status"), [("https://api.example.org", 200), ("https://elsewhere.example", 403)])
+def test_try_it_out_works_from_the_node_page_under_the_module_defaults(origin: str, status: int) -> None:
+    # Browsers send Origin on every POST, Swagger UI's same-origin ones too. The module's
+    # defaults (haf_ai.yaml) with PUBLIC_HOSTNAME=api.example.org: hosts and origins.
+    hosts = ("api.example.org", "api.example.org:*", "haf-ai:*", "localhost:*", "127.0.0.1:*")
+    with make_client(FakeNode(), allowed_hosts=hosts, allowed_origins=("https://api.example.org",)) as test_client:
+        document = test_client.get("/", headers={"Host": "api.example.org"}).json()
+        headers = {**HEADERS, "Host": "api.example.org", "Origin": origin}
+        reply = test_client.post("/mcp", json=examples(document)["tools_list"]["value"], headers=headers)
+    assert reply.status_code == status
 
 
 def test_an_example_call_reaches_the_tool() -> None:
@@ -116,10 +137,15 @@ def test_the_module_labels_put_haf_ai_on_status_api() -> None:
     module = (DEPLOY / "haf_ai.yaml").read_text(encoding="utf-8")
     assert '- "io.hive.swagger.url=/haf-ai-api/"' in module
     assert '- "io.hive.swagger.name=HAF AI (MCP)"' in module
-    assert '- "io.hive.healthcheck.port=7021"' in module
+    # Opt-in: the healthchecks image is pulled, so an agent on 7021 exists only once the node's
+    # image carries it; an empty port reads `unknown`, not a false `unhealthy`.
+    assert '- "io.hive.healthcheck.port=${HAF_AI_HEALTHCHECK_PORT:-}"' in module
+    # The node's own site, for Swagger UI's same-origin POSTs (the test above).
+    assert "HAF_AI_ALLOWED_ORIGINS: ${HAF_AI_ALLOWED_ORIGINS:-https://${PUBLIC_HOSTNAME}}" in module
     readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
-    assert "nc -lk -p 7021 -e /checks/haf_ai.sh &" in readme
+    assert "listen 7021 /checks/haf_ai.sh\n" in readme
     assert "COPY checks/haf_ai.sh /checks/haf_ai.sh" in readme
+    assert "HAF_AI_HEALTHCHECK_PORT=7021" in readme
 
 
 def _git_mode(path: Path) -> str:

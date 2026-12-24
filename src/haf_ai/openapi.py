@@ -14,8 +14,8 @@ from typing import Any
 
 from . import __version__
 
-# The route haf_api_node gives the module (Caddy and Varnish strip it). Listed first, so
-# Swagger UI on the node sends its requests there; `/` is for a container run on its own.
+# The route haf_api_node gives the module (Caddy and Varnish strip it): where Swagger UI on
+# the node must send its requests. The only server listed: on the node `/mcp` is not HAF AI.
 NODE_PREFIX = "/haf-ai-api"
 # The protocol version the examples name; the server also answers the newer ones.
 EXAMPLE_PROTOCOL = "2025-06-18"
@@ -71,7 +71,8 @@ def build_spec(tools: list[Any], git_hash: str) -> dict[str, Any]:
     schemas: dict[str, Any] = {}
     lines = []
     for tool in tools:
-        summary = (tool.description or "").strip().split("\n", 1)[0]
+        # The first paragraph, unwrapped (a docstring sentence can span lines).
+        summary = " ".join((tool.description or "").strip().split("\n\n", 1)[0].split())
         lines.append(f"- `{tool.name}`: {summary}")
         schemas[f"{tool.name}_arguments"] = tool.input_schema
         examples[tool.name] = {
@@ -88,22 +89,22 @@ def build_spec(tools: list[Any], git_hash: str) -> dict[str, Any]:
         "requests to it; each tool's arguments are listed under Schemas.\n\n"
         "Tools:\n" + "\n".join(lines) + "\n\n"
         "Limits per client: tool calls and searches (`search_posts` and `similar_posts` "
-        "together) per minute; a limited call answers with a JSON-RPC error that says when "
-        "to try again."
+        "together) per minute. A limited call answers with a tool result whose "
+        "`isError` is true and whose `structuredContent.error` has code `rate_limited` and "
+        "`retry_after_s`."
     )
     return {
         "openapi": "3.1.0",
         "info": {
             "title": "HAF AI",
-            "version": __version__,
+            # The build's hash, as /status-api shows it for the image and the sibling apps'
+            # documents carry; the package version beside it.
+            "version": git_hash,
+            "x-haf-ai-version": __version__,
             "description": description,
             "license": {"name": "MIT", "identifier": "MIT"},
-            "x-git-hash": git_hash,
         },
-        "servers": [
-            {"url": NODE_PREFIX, "description": "haf_api_node"},
-            {"url": "/", "description": "the container on its own"},
-        ],
+        "servers": [{"url": NODE_PREFIX, "description": "haf_api_node"}],
         "paths": {
             "/mcp": {
                 "post": {

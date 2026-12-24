@@ -25,12 +25,14 @@ services:
     labels:
       # /status-api and Swagger UI list every container carrying io.hive.swagger.url, and
       # Swagger UI loads that URL as an OpenAPI document: HAF AI serves one at / (see
-      # src/haf_ai/openapi.py). The healthcheck port is this module's agent on
-      # haproxy-healthchecks (README step 8); without it the row reads unhealthy.
+      # src/haf_ai/openapi.py). The healthcheck port names this module's agent on
+      # haproxy-healthchecks (README step 8). That image is pulled, not built on the node, so
+      # the port stays empty (the row reads `unknown`) until the node's image carries the
+      # check; then set HAF_AI_HEALTHCHECK_PORT=7021. A port with no agent reads `unhealthy`.
       - "io.hive.swagger.url=/haf-ai-api/"
       - "io.hive.swagger.name=HAF AI (MCP)"
       - "io.hive.swagger.order=11"
-      - "io.hive.healthcheck.port=7021"
+      - "io.hive.healthcheck.port=${HAF_AI_HEALTHCHECK_PORT:-}"
     environment:
       # Upstreams on the node's internal network (HAProxy; HiveSense's API with its
       # /hivesense-api prefix stripped, as Varnish strips it).
@@ -58,9 +60,14 @@ services:
       # recreated container gets a new address.
       HAF_AI_TRUSTED_PROXIES: ${HAF_AI_TRUSTED_PROXIES:-haproxy}
       # The Host headers /mcp accepts (MCP's DNS-rebinding rule). A node serving several site
-      # names (CADDY_SITES) lists them all, or sets `*`: Caddy already admits only its sites.
+      # names (CADDY_SITES) lists them all, and their origins below. Not `*`: it turns off the
+      # Origin check too, and Caddy answers every CORS preflight, so any web page could then
+      # spend this node's tool calls through its visitors' browsers.
       HAF_AI_ALLOWED_HOSTS: ${HAF_AI_ALLOWED_HOSTS:-${PUBLIC_HOSTNAME},${PUBLIC_HOSTNAME}:*,haf-ai:*,localhost:*,127.0.0.1:*}
-      HAF_AI_ALLOWED_ORIGINS: ${HAF_AI_ALLOWED_ORIGINS:-}
+      # The Origin values /mcp accepts once the Host check is on. Browsers send Origin on every
+      # POST, same-origin too, so the node's own site must be listed for Swagger UI's "Try it
+      # out"; a node with several sites lists each (https://<site>). Never `*` for this.
+      HAF_AI_ALLOWED_ORIGINS: ${HAF_AI_ALLOWED_ORIGINS:-https://${PUBLIC_HOSTNAME}}
       HAF_AI_LOG_LEVEL: ${HAF_AI_LOG_LEVEL:-info}
     command: ["haf-ai", "--http", "--host", "0.0.0.0", "--port", "8000"]
     healthcheck:
