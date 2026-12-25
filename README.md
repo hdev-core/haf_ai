@@ -138,7 +138,7 @@ Unset and empty both mean the default. An upstream is switched off with `off`.
 | `HAF_AI_TIMEOUT_S` / `HAF_AI_SEARCH_TIMEOUT_S` | `15` / `15` |
 | `HAF_AI_SEARCH_SLOTS` / `HAF_AI_SEARCH_QUEUE_S` | `2` / `2` (searches in flight; seconds a search waits for a slot) |
 | `HAF_AI_CACHE_TTL_S` / `HAF_AI_CACHE_MAX_ENTRIES` | `600` / `200` |
-| `HAF_AI_RATE_LIMIT_PER_MIN` | `60` tool calls per client (an IPv6 client: per /64) per minute in HTTP mode (`0`: no limit). Request bodies over 64 KiB are refused (413) |
+| `HAF_AI_RATE_LIMIT_PER_MIN` | `60` tool calls per client (an IPv6 client: per /64) per minute in HTTP mode (`0`: no limit). Request bodies over 64 KiB are refused (413). A request refused for its Host, Origin or Content-Type (421/403/400) costs no tokens |
 | `HAF_AI_TRUSTED_PROXIES` | empty (addresses, CIDR ranges or host names whose `X-Real-IP` names the client; their requests without a valid header share one bucket) |
 | `HAF_AI_ALLOWED_HOSTS` / `HAF_AI_ALLOWED_ORIGINS` | empty (Host and Origin values `/mcp` accepts. Host: empty or `*` does not check it. Origin: checked whenever a request carries one, so empty refuses every browser request (agents send none); only a list containing `*` turns it off. On a loopback bind each empty list is replaced by a `localhost` list) |
 | `HAF_AI_GLOBAL_RATE_LIMIT_PER_MIN` | `600` tool calls per minute from all clients together (`0`: none) |

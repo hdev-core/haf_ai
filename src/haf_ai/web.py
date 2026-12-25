@@ -30,7 +30,7 @@ import socket
 import time
 from typing import Any
 
-from mcp.server.transport_security import TransportSecuritySettings
+from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -254,8 +254,16 @@ class RateLimitMiddleware:
         trusted: tuple[str, ...],
         global_limiter: RateLimiter | None = None,
         search_limiter: RateLimiter | None = None,
+        security: TransportSecuritySettings | None = None,
     ) -> None:
         self.app = app
+        # The MCP layer's own header checks (Host, Origin, Content-Type prefix), run here first
+        # so that a request they refuse costs no tokens: a web page whose visitors' browsers post
+        # to /mcp must not empty their buckets (or the global one) for the agents sharing them.
+        # Its later refusals (strict Content-Type 415, Accept 406) still cost one, as a valid
+        # call does; a cross-site browser request never gets that far. Runs on every POST: the
+        # only POST route is /mcp, others answer 400/403/421 here instead of 404/405.
+        self.security = TransportSecurityMiddleware(security) if security is not None else None
         self.limiter = limiter
         self.global_limiter = global_limiter
         self.search_limiter = search_limiter
@@ -267,6 +275,11 @@ class RateLimitMiddleware:
         if scope["type"] != "http" or scope["method"] != "POST":
             await self.app(scope, receive, send)
             return
+        if self.security is not None:
+            refusal = await self.security.validate_request(Request(scope), is_post=True)
+            if refusal is not None:
+                await refusal(scope, receive, send)
+                return
 
         for name, value in scope.get("headers", []):
             if name == b"content-length" and (not value.isdigit() or int(value) > MAX_BODY_BYTES):
@@ -408,11 +421,12 @@ def http_app(mcp: Any, settings: Settings, host: str) -> ASGIApp:
     rate limit, with the Host and Origin checks of transport_security()."""
     # A client that hangs up cancels its call (2026-07-28 requests; the SDK runs legacy ones to
     # the end), so the upstream fetch and its slots are not spent on a reply nobody reads.
+    security = transport_security(settings, host)
     app = mcp.streamable_http_app(
         stateless_http=True,
         json_response=True,
         json_cancel_on_disconnect=True,
-        transport_security=transport_security(settings, host),
+        transport_security=security,
         host=host,
     )
     return RateLimitMiddleware(
@@ -421,4 +435,5 @@ def http_app(mcp: Any, settings: Settings, host: str) -> ASGIApp:
         settings.trusted_proxies,
         RateLimiter(settings.global_rate_limit_per_min),
         RateLimiter(settings.search_rate_limit_per_min),
+        security,
     )
