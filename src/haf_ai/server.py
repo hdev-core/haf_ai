@@ -117,10 +117,10 @@ THREADS_IN_FLIGHT = 4
 def _check_account(author: str) -> str:
     author = (author or "").strip().lstrip("@")
     if not author.isascii():  # "\u212a".lower() is "k": a look-alike must not become a name
-        raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"not a Hive account name: {author!r}")
+        raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"not a Hive account name: {author[:40]!r}")
     author = author.lower()
     if not ACCOUNT_RE.match(author):
-        raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"not a Hive account name: {author!r}")
+        raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"not a Hive account name: {author[:40]!r}")
     return author
 
 
@@ -312,6 +312,8 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
     # get_posts' own slots: threads hold theirs through the hivemind fetch, and a slow hivemind
     # must not hold up get_posts, whose fetches are done before it cleans.
     posts_in_flight = asyncio.Semaphore(THREADS_IN_FLIGHT)
+    # And the post lists': a list with its votes (1.28.8) can be over a megabyte.
+    lists_in_flight = asyncio.Semaphore(THREADS_IN_FLIGHT)
     # Its own workers, not the default pool the resolver (web.py) also uses.
     cleaner = ThreadPoolExecutor(max_workers=THREADS_IN_FLIGHT, thread_name_prefix="haf-ai-clean")
 
@@ -322,6 +324,28 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
         work = asyncio.get_running_loop().run_in_executor(cleaner, job)
         work.add_done_callback(lambda _: slots.release())
         return work
+
+    async def post_list(
+        method: str, params: dict[str, Any], *, limit: int, nsfw: bool, author: str | None = None
+    ) -> tuple[list[dict[str, Any]], int, str | None]:
+        """A hivemind post list as snippets, how many posts the filters dropped, and the date of
+        its first usable post, dropped or not. With `author`, rows by anyone else are not used.
+        Holds one slot from the fetch to the end of the cleaning, as get_discussion does."""
+        call_links = links()  # here: the worker thread does not see the client tag
+        await lists_in_flight.acquire()
+        handed_off = False
+        try:
+            posts = await up.hivemind_vote_free(method, with_observer(params))
+            if not isinstance(posts, list):
+                raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "hivemind returned an unexpected shape")
+            posts = [p for p in posts if is_usable(p) and (author is None or p["author"] == author)]
+            work = hand_to_cleaner(lambda: _snippets(posts, call_links, limit=limit, nsfw=nsfw), lists_in_flight)
+            handed_off = True
+        finally:
+            if not handed_off:
+                lists_in_flight.release()
+        items, dropped = await asyncio.shield(work)
+        return items, dropped, posts[0].get("created") if posts else None
 
     async def probe() -> None:
         _cacheable(await up.hivesense_get(  # the answer must have the shape users' searches need
@@ -592,13 +616,9 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             if tag and not TAG_RE.match(tag):
                 raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"not a tag: {tag!r}")
             where = community or tag or ""
-            posts = await up.hivemind_vote_free(
-                "bridge.get_ranked_posts",
-                with_observer({"sort": sort, "tag": where, "limit": LIST_MAX}),
+            items, dropped, _ = await post_list(
+                "bridge.get_ranked_posts", {"sort": sort, "tag": where, "limit": LIST_MAX}, limit=limit, nsfw=nsfw
             )
-            if not isinstance(posts, list):
-                raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "hivemind returned an unexpected shape")
-            items, dropped = _snippets(posts, links(), limit=limit, nsfw=nsfw)
             return ok_result(_fit_budget({
                 "sort": sort,
                 "community": community,
@@ -618,22 +638,21 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
 
         Use this for what an account posted recently or last: search_posts cannot filter by
         author. Covers the account's newest 20 posts; limit 1-20 (default 10). NSFW-tagged posts
-        are left out unless nsfw is true.
+        are left out unless nsfw is true; newest_created is the date of the account's newest
+        post even when that post was left out. Cross-posts are included: their text starts "This
+        is a cross post of" and names the post they repeat.
         """
         try:
             author = _check_account(author)
             limit = _bounded(limit, 1, LIST_MAX, "limit")
-            posts = await up.hivemind_vote_free(
+            items, dropped, newest = await post_list(
                 "bridge.get_account_posts",
-                with_observer({"sort": "posts", "account": author, "limit": LIST_MAX}),
+                {"sort": "posts", "account": author, "limit": LIST_MAX},
+                limit=limit, nsfw=nsfw, author=author,
             )
-            if not isinstance(posts, list):
-                raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "hivemind returned an unexpected shape")
-            # An upstream row by anyone else is never shown as this account's.
-            own = [p for p in posts if is_usable(p) and p["author"] == author]
-            items, dropped = _snippets(own, links(), limit=limit, nsfw=nsfw)
             return ok_result(_fit_budget({
                 "author": author,
+                "newest_created": newest,
                 "posts": items,
                 "filtered_out": dropped,
                 "note": UNTRUSTED_NOTE,
