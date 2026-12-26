@@ -2,7 +2,9 @@
 
 A read-only [MCP](https://modelcontextprotocol.io) server that lets AI assistants read Hive content
 through a HAF API node: hivemind for posts, threads and rankings, HiveSense for semantic search, and
-haf_stats for sync status. It holds no keys, signs nothing, calls no LLM and keeps no database.
+haf_stats for sync status. It holds no Hive keys, signs no transactions and calls no LLM. Its only
+state, when an operator turns the citation resolver on, is the resolver's link-signing key and
+daily click counts (below).
 
 It runs as a haf_api_node module (`deploy/haf_api_node/`), so any node operator can offer it at
 `https://<node>/haf-ai-api/mcp`.
@@ -145,8 +147,58 @@ Unset and empty both mean the default. An upstream is switched off with `off`.
 | `HAF_AI_SEARCH_RATE_LIMIT_PER_MIN` | `10` `search_posts` and `similar_posts` calls together per client per minute in HTTP mode (`0`: only the general limit) |
 | `HAF_AI_BREAKER_CLIENTS` | `3` distinct clients whose searches must fail or be slow before search pauses for everyone |
 | `HAF_AI_PUBLIC_URL` | empty (the node's public address, shown by `node_status`) |
+| `HAF_AI_RESOLVER_URL` | empty: the citation resolver is off and links go straight to the front end. Set to the address HAF AI is reached at (e.g. `https://<node>/haf-ai-api`) to turn it on (below) |
+| `HAF_AI_DATA_DIR` | empty (where the resolver keeps its signing key and click counts; empty or not writable: in memory, unreadable and lost on restart, with links signed under a key that changes on restart) |
 | `HAF_AI_LOG_LEVEL` | `INFO` |
 | `HAF_AI_GIT_HASH` | set by the image build; served by `/version` |
+
+## The citation resolver
+
+Proposal #391 promises 500 citation click-throughs a week, so the clicks have to be seen. With
+`HAF_AI_RESOLVER_URL` set, the `link` and `citation` of every post a tool returns (replies in a
+thread excepted: they keep direct links, so a thread's size budget is unchanged) become
+`<HAF_AI_RESOLVER_URL>/go/@author/permlink?c=<client>&s=<signature>`. That route redirects
+(302) to the post on `HAF_AI_FRONTEND_URL`, the only place it ever redirects to: the author and
+permlink must have the shapes HAF AI returns, or it answers 404. It counts the click only when
+`s` is the signature HAF AI made for that post and client (an HMAC with a key kept in
+`HAF_AI_DATA_DIR/resolver.key`), so made-up links and edited `c` values redirect but count
+nothing. `resolve_url` accepts these links too.
+
+- **Stored:** per UTC day, client and kind, a count. No address, post or user agent. `c` comes
+  from a fixed list (claude-ai, claude-code, cursor, chatgpt, haf-ai-ui, vscode, other), mapped
+  from the User-Agent of the tool call that returned the link. HAF AI's own access log leaves
+  out `/go` requests; the node's Caddy access log, if turned on, still records them like any
+  other request.
+- **Reader or automated:** a browser following a link (`Sec-Fetch-Mode: navigate`,
+  `Sec-Fetch-Dest: document`, a browser User-Agent not on the automated list, no prefetch)
+  counts as a reader; anything else that GETs it (link previews, agents fetching the page,
+  scripts) as automated. HEAD is not counted. One reader (an IPv4 address, or an IPv6 /48)
+  counts once a day per post and at most 5 times a day in all (automated: 20); past that the
+  link still redirects. The per-post memory is kept for the day only, in the process.
+- **Reader-days:** each day also stores, per client, how many distinct readers clicked. Reader
+  clicks far above reader-days mean a few addresses clicking a lot: read the two together.
+- **Still counted wrongly:** headless browsers driven by programs, previewers posing as
+  browsers, one person on many addresses, and anyone with a few addresses clicking real links on
+  purpose (5 a day each). **Missed:** links copied as text, browsers that strip
+  the `Sec-Fetch` headers.
+- **Read:** `haf-ai-clicks [--weeks N]` prints the weekly totals (ISO weeks, UTC: `reader`,
+  `automated`, `reader_days`, and the same per client) as JSON; in the node's stack, `docker
+  compose exec haf-ai haf-ai-clicks`. There is no HTTP endpoint.
+- **The volume:** the key and the counts live in `HAF_AI_DATA_DIR`. Losing it (or a directory
+  HAF AI cannot write, which it logs) means a new key: every link handed out before stops
+  counting, and counts kept in memory are lost on restart and cannot be read.
+- **Off again:** unset `HAF_AI_RESOLVER_URL`. Links go straight to the front end, the `/go`
+  links already handed out keep redirecting, uncounted, and `resolve_url` no longer takes them
+  (the post's front-end link still works).
+- **Behind Caddy:** the reader is taken from `X-Real-IP`, as for the rate limit (see
+  `deploy/haf_api_node/README.md`). Where Caddy does not set it, every click is one reader (the
+  daily caps stop counting early) or, if the caller's header is passed on, one machine can pose
+  as many readers.
+
+The resolver lengthens each post's link, which appears twice (`link` and `citation`), by the
+difference between the two addresses plus about 30 characters (`/go`, `?c=<client>`,
+`&s=<12 characters>`): about 55 on a node such as `https://<node>/haf-ai-api` linking to
+`https://hive.blog`.
 
 ## Run
 
@@ -155,7 +207,7 @@ python -m venv .venv
 .venv/Scripts/pip install -c constraints.txt -e ".[dev]"   # .venv/bin/pip on Linux/macOS
 
 haf-ai                                      # stdio (Claude Desktop / Claude Code)
-haf-ai --http --host 127.0.0.1 --port 8000  # Streamable HTTP at /mcp (stateless, JSON), /health, /version
+haf-ai --http --host 127.0.0.1 --port 8000  # Streamable HTTP at /mcp (stateless, JSON), /health, /version, /go
 ```
 
 In HTTP mode `GET /` returns an OpenAPI 3.1 document of the endpoint, built from the tool list

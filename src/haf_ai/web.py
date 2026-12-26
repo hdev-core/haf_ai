@@ -1,5 +1,5 @@
-"""HTTP mode: the MCP endpoint at /mcp, /health, /version, the OpenAPI document at /, and the
-per-client rate limit.
+"""HTTP mode: the MCP endpoint at /mcp, /health, /version, the OpenAPI document at /, the
+citation resolver at /go/@author/permlink (citations.py), and the per-client rate limit.
 
 The limit is per client IP for everyone, as on the rest of the node (plan Appendix B, "Safety
 and identity"). The client IP is the X-Real-IP header the node's Caddy sets, trusted only from
@@ -32,10 +32,11 @@ from typing import Any
 
 from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__
+from .citations import CLIENT_TAG, Resolver, classify, client_tag, destination
 from .config import Settings
 from .controls import CLIENT, quorum_key
 from .openapi import build_spec, encode
@@ -64,6 +65,8 @@ LIGHT_CALLS_PER_MIN = 15.0
 RECENT_CALLS_WINDOW_S = 60.0
 # The bucket shared by trusted-proxy requests without a valid X-Real-IP.
 NO_HEADER_BUCKET = "trusted-proxy-without-x-real-ip"
+# The resolver's answers are never cached: a cached redirect is a click nobody counts.
+NO_STORE = {"cache-control": "no-store", "x-robots-tag": "noindex"}
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -319,14 +322,17 @@ class RateLimitMiddleware:
         if wait > 0:
             await _send_json(send, 200, _rate_limited_reply(request_id, wait, what))
             return
-        if bucket is None:
-            await self.app(scope, replay, send)
-            return
-        token = CLIENT.set(bucket)
+        # The client tag the call's links carry (citations.py), from its User-Agent; set even when
+        # the call is served unmetered.
+        agent = next((v.decode("latin-1") for n, v in scope.get("headers", []) if n == b"user-agent"), "")
+        tag = CLIENT_TAG.set(client_tag(agent))
+        token = CLIENT.set(bucket) if bucket is not None else None
         try:
             await self.app(scope, replay, send)
         finally:
-            CLIENT.reset(token)
+            CLIENT_TAG.reset(tag)
+            if token is not None:
+                CLIENT.reset(token)
 
     async def _check(self, scope: Scope, body: bytes) -> tuple[float, str, Any, str | None]:
         """(seconds to wait, what ran out, the request id, the client's bucket); the bucket is None
@@ -366,11 +372,41 @@ def git_hash() -> str:
     return os.environ.get("HAF_AI_GIT_HASH", "").strip() or "unspecified"
 
 
-def add_routes(mcp: Any) -> None:
+def add_routes(mcp: Any, settings: Settings, resolver: Resolver) -> None:
     """/health (liveness only: an upstream being down does not make this container unable to
-    serve, plan Appendix C), /version (the git hash, as the other HAF apps serve it) and / (the
-    OpenAPI document haf_api_node's Swagger UI and /status-api read, see openapi.py)."""
+    serve, plan Appendix C), /version (the git hash, as the other HAF apps serve it), / (the
+    OpenAPI document haf_api_node's Swagger UI and /status-api read, see openapi.py) and the
+    citation resolver /go/@author/permlink (citations.py)."""
     spec: list[bytes] = []
+    trusted = TrustedProxies(settings.trusted_proxies)
+    warned_no_header = False
+
+    async def go(request: Request) -> Response:
+        nonlocal warned_no_header
+        author, permlink = request.path_params["author"], request.path_params["permlink"]
+        target = destination(settings.frontend_url, author, permlink)
+        if target is None:
+            return PlainTextResponse("not a Hive post link", status_code=404, headers=NO_STORE)
+        # Counted only while the resolver is on, and only for links it signed; every valid id
+        # redirects, so links handed out keep working after the resolver is turned off.
+        if resolver.url:
+            try:
+                kind = classify(request.method, request.headers)
+                client, sig = request.query_params.get("c", ""), request.query_params.get("s", "")
+                if kind is not None and resolver.signed(author, permlink, client, sig):
+                    bucket = await client_bucket(request.scope, trusted)
+                    if bucket == NO_HEADER_BUCKET and not warned_no_header:
+                        log.warning("a trusted proxy sent no valid X-Real-IP; all clicks count as one reader")
+                        warned_no_header = True
+                    resolver.counter.record(bucket, author, permlink, client, kind)
+            except Exception:  # counting must never stop the redirect
+                log.exception("click counting failed")
+        return Response(status_code=302, headers={"location": target, **NO_STORE})
+
+    # With and without a trailing slash: Starlette's own slash redirect would be built from the
+    # Host header, as http, and without the gateway's /haf-ai-api prefix.
+    for path in ("/go/@{author}/{permlink}", "/go/@{author}/{permlink}/"):
+        mcp.custom_route(path, methods=["GET"], include_in_schema=False)(go)
 
     @mcp.custom_route("/health", methods=["GET"], include_in_schema=False)
     async def health(_request: Request) -> Response:

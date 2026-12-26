@@ -1,7 +1,9 @@
 # HAF AI: a read-only MCP server (https://modelcontextprotocol.io) that gives AI assistants
 # citable access to Hive content through this node's own APIs: hivemind (bridge.*) and
-# HiveSense, plus haf_stats for its node_status tool. It holds no keys, signs nothing, calls
-# no LLM and keeps no database: one stateless container, like drone.
+# HiveSense, plus haf_stats for its node_status tool. It holds no Hive keys, signs no
+# transactions and calls no LLM: one container, like drone, whose only state is the citation
+# resolver's link-signing key and daily click counts (a small SQLite file), on the haf_ai_data
+# volume.
 #
 # Public endpoint: https://${PUBLIC_HOSTNAME}/haf-ai-api/mcp (MCP Streamable HTTP, stateless,
 # JSON responses). Caddy -> Varnish (pass, never cached: MCP requests are POSTs that must not
@@ -44,6 +46,14 @@ services:
       # haf_stats is its own profile: with it on, set http://haproxy:7016 for node_status.
       HAF_AI_HAF_STATS_URL: ${HAF_AI_HAF_STATS_URL:-off}
       HAF_AI_FRONTEND_URL: ${HAF_AI_FRONTEND_URL:-https://hive.blog}
+      # The citation resolver, off unless set: e.g. https://${PUBLIC_HOSTNAME}/haf-ai-api turns
+      # post links into signed <it>/go/@author/permlink links, which count the click (per day
+      # and client; HAF AI stores no address or post) and redirect to HAF_AI_FRONTEND_URL. Needs an
+      # image with the resolver (older ones ignore it); the signing key lives on haf_ai_data. Read the weekly totals
+      # with `docker compose exec haf-ai haf-ai-clicks`. Turned off again, the links handed out
+      # keep redirecting.
+      HAF_AI_RESOLVER_URL: ${HAF_AI_RESOLVER_URL:-}
+      HAF_AI_DATA_DIR: /data
       HAF_AI_OBSERVER: ${HAF_AI_OBSERVER:-}
       HAF_AI_TIMEOUT_S: ${HAF_AI_TIMEOUT_S:-15}
       HAF_AI_SEARCH_TIMEOUT_S: ${HAF_AI_SEARCH_TIMEOUT_S:-15}
@@ -86,11 +96,13 @@ services:
         condition: service_healthy
         required: false
     restart: unless-stopped
-    # Stateless and keyless: nothing to write, no privilege to keep. (New to the stack: no
+    # No Hive keys, and nothing to write outside /data: no privilege to keep. (New to the stack: no
     # other module sets these yet.)
     read_only: true
     tmpfs:
       - /tmp
+    volumes:
+      - haf_ai_data:/data
     cap_drop:
       - ALL
     security_opt:
@@ -99,3 +111,6 @@ services:
     pids_limit: 256
     networks:
       - haf-network
+
+volumes:
+  haf_ai_data:

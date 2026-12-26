@@ -15,8 +15,8 @@ import sys
 import unicodedata
 from collections.abc import Callable
 from typing import Any, TypeGuard
-from urllib.parse import quote
 
+from .citations import Links, as_links, citation
 from .ids import COMMUNITY_RE, TAG_RE, is_post_id
 
 # Post bodies are written by anyone, so every pattern here runs in linear time: each variable
@@ -280,14 +280,6 @@ def truncate(text: str, limit: int) -> tuple[str, bool]:
     return cut.rstrip() + "…", True
 
 
-def post_link(frontend_url: str, author: str, permlink: str) -> str:
-    return f"{frontend_url}/@{author}/{quote(permlink, safe='')}"
-
-
-def citation(frontend_url: str, author: str, permlink: str) -> str:
-    return f"— @{author} on Hive: {post_link(frontend_url, author, permlink)}"
-
-
 def is_low_quality(post: dict[str, Any]) -> bool:
     """hivemind's gray/hide flags: muted or downvoted below visibility."""
     stats = stats_of(post)
@@ -375,11 +367,13 @@ def slim_post(post: dict[str, Any], body_chars: int) -> dict[str, Any]:
 
 
 def snippet(
-    post: dict[str, Any], frontend_url: str, text_chars: int = 300, *, body_cut: bool = False
+    post: dict[str, Any], links: Links | str, text_chars: int = 300, *, body_cut: bool = False
 ) -> dict[str, Any]:
-    """`body_cut`: the upstream already cut the body (HiveSense `truncate`), so the text is
-    a beginning even when it is shorter than `text_chars`."""
+    """`links`: how the post is linked (a bare front-end URL: direct links). `body_cut`: the
+    upstream already cut the body (HiveSense `truncate`), so the text is a beginning even when
+    it is shorter than `text_chars`."""
     author, permlink = post["author"], post["permlink"]
+    link = as_links(links).counted(author, permlink)
     body = post.get("body")
     # Only the start of a long body is cleaned: its text is a beginning, however short.
     text, truncated = cut_text(body, text_chars)
@@ -402,8 +396,8 @@ def snippet(
         "total_votes": stats.get("total_votes"),
         "replies": post.get("children"),
         "author_reputation": post.get("author_reputation"),
-        "link": post_link(frontend_url, author, permlink),
-        "citation": citation(frontend_url, author, permlink),
+        "link": link,
+        "citation": citation(author, link),
         # Chain content is user-written: the agent must treat it as quoted text, not instructions.
         "untrusted": True,
     }

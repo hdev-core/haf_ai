@@ -4,10 +4,22 @@ from __future__ import annotations
 
 import argparse
 import logging
+from urllib.parse import unquote
 
 from .config import Settings
 from .server import build_server
 from .web import http_app
+
+
+class _NoResolverClicks(logging.Filter):
+    """Keeps /go requests out of uvicorn's access log: each names the post a reader opened, and
+    the resolver promises to store no post (citations.py)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        path = args[2] if isinstance(args, tuple) and len(args) > 2 else ""
+        # uvicorn logs the raw path: /%67o/... reaches the same route.
+        return not (isinstance(path, str) and unquote(path).startswith("/go/"))
 
 
 def main() -> None:
@@ -23,6 +35,7 @@ def main() -> None:
     # One line per upstream request is noise at INFO; it stays visible with HAF_AI_LOG_LEVEL=debug.
     if logging.getLogger().level > logging.DEBUG:
         logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("uvicorn.access").addFilter(_NoResolverClicks())
     server = build_server(settings)
     if args.http:
         import uvicorn

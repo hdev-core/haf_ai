@@ -54,7 +54,7 @@ def test_the_document_covers_the_endpoint_and_every_tool(monkeypatch) -> None:
     assert document["openapi"] == "3.1.0"
     # The build's hash, as /status-api shows the image's version.
     assert document["info"]["version"] == "0a1b2c3d"
-    assert set(document["paths"]) == {"/mcp", "/health", "/version"}
+    assert set(document["paths"]) == {"/mcp", "/health", "/version", "/go/@{author}/{permlink}"}
     # On the node Swagger UI must send its requests under the module's route, and only there.
     assert [server["url"] for server in document["servers"]] == ["/haf-ai-api"]
     assert set(examples(document)) == TOOLS | {"tools_list"}

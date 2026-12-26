@@ -2,7 +2,8 @@
 
 haf_api_node lists an app on both pages by its container's `io.hive.swagger.url` label, and
 Swagger UI loads that URL as an OpenAPI document. HAF AI is an MCP server, not a REST API, so
-the document describes the one JSON-RPC endpoint (POST /mcp) plus /health and /version, with
+the document describes the one JSON-RPC endpoint (POST /mcp) plus /health, /version and the
+citation resolver's redirect (/go/@author/permlink, used only when the operator turns it on), with
 one ready-to-send example per tool. It is built from the server's own tool list, so a tool
 added or changed in code shows up here without a second copy to keep in step.
 """
@@ -148,6 +149,34 @@ def build_spec(tools: list[Any], git_hash: str) -> dict[str, Any]:
                     "summary": "Liveness (an upstream being down does not fail it)",
                     "operationId": "health",
                     "responses": {"200": {"description": "Serving"}},
+                }
+            },
+            "/go/@{author}/{permlink}": {
+                "get": {
+                    "summary": "Citation link: counts the click and redirects to the post on the operator's front end",
+                    "description": (
+                        "Post links take this form when HAF_AI_RESOLVER_URL is set. The redirect"
+                        " goes only to HAF_AI_FRONTEND_URL. Clicks on links this server signed are"
+                        " counted per day and client; HAF AI stores no address or post (the node's"
+                        " web server access log, if on, records the request like any other)."
+                    ),
+                    "operationId": "go",
+                    "parameters": [
+                        {"name": "author", "in": "path", "required": True,
+                         "schema": {"type": "string", "pattern": "^[a-z][a-z0-9.-]{1,15}$"}},
+                        {"name": "permlink", "in": "path", "required": True,
+                         "schema": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,255}$"}},
+                        {"name": "c", "in": "query", "required": False,
+                         "description": "The client the link was returned to (one of a fixed list)",
+                         "schema": {"type": "string"}},
+                        {"name": "s", "in": "query", "required": False,
+                         "description": "This server's signature of the post and c; unsigned clicks are not counted",
+                         "schema": {"type": "string", "pattern": "^[A-Za-z0-9_-]{12}$"}},
+                    ],
+                    "responses": {
+                        "302": {"description": "To the post on the front end (Location header)"},
+                        "404": {"description": "Not a post id this server would link"},
+                    },
                 }
             },
             "/version": {

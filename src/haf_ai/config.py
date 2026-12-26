@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 
 def _env(name: str, default: str) -> str:
@@ -22,6 +23,19 @@ def _list(name: str) -> tuple[str, ...]:
     return tuple(v.strip() for v in _env(name, "").split(",") if v.strip())
 
 
+def _resolver_url(value: str) -> str:
+    """An absolute http(s) URL without query or fragment, or "" (off). Links are built from it,
+    so anything else stops the server at start rather than hand out broken links."""
+    url = value.rstrip("/")
+    if url.lower() == "off":
+        return ""
+    if url:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.query or parsed.fragment:
+            raise ValueError(f"HAF_AI_RESOLVER_URL must be an http(s) URL without query: {value!r}")
+    return url
+
+
 @dataclass(frozen=True)
 class Settings:
     # Base URL of the HAF API node; the upstream URLs below default to paths under it.
@@ -30,7 +44,7 @@ class Settings:
     hivemind_url: str
     # HiveSense REST root; "" (HAF_AI_HIVESENSE_URL=off) disables HiveSense (degraded mode).
     hivesense_url: str
-    # Front end used for citation links until the citation resolver exists (plan §3).
+    # The front end every post link opens on (directly, or through the citation resolver).
     frontend_url: str
     # haf_stats REST root, read by node_status; "" (HAF_AI_HAF_STATS_URL=off) leaves it out.
     haf_stats_url: str
@@ -68,6 +82,13 @@ class Settings:
     # Distinct clients whose searches must fail or be slow before search pauses for everyone;
     # fewer only pause the clients concerned (controls.CircuitBreaker). At least 2.
     breaker_clients: int = 3
+    # The public address HAF AI is reached at (for the node's stack: https://<site>/haf-ai-api).
+    # Set, it turns the citation resolver on: post links become <it>/go/@author/permlink, which
+    # counts the click and redirects to frontend_url (citations.py). Empty: direct links.
+    resolver_url: str = ""
+    # Where the resolver's click counts are kept (a volume in the node's stack); empty: memory
+    # only, gone on restart.
+    data_dir: str = ""
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -95,4 +116,6 @@ class Settings:
             global_rate_limit_per_min=int(_env("GLOBAL_RATE_LIMIT_PER_MIN", "600")),
             search_rate_limit_per_min=int(_env("SEARCH_RATE_LIMIT_PER_MIN", "10")),
             breaker_clients=max(2, int(_env("BREAKER_CLIENTS", "3"))),
+            resolver_url=_resolver_url(_env("RESOLVER_URL", "")),
+            data_dir=_env("DATA_DIR", ""),
         )

@@ -1,4 +1,6 @@
-# HAF AI: one stateless Python service, run by haf_api_node's haf_ai.yaml module.
+# HAF AI: one Python service, run by haf_api_node's haf_ai.yaml module. Its only state is the
+# citation resolver's click counts, in /data (a volume in the module; owned by the service user
+# here, so a new named volume starts with that owner).
 #
 # Built like haf_fyp's python image (python:3.14-slim: the mcp SDK's dependencies need a normal
 # Python, not a chiseled one), with haf_stats' numeric non-root user. No HEALTHCHECK here,
@@ -23,7 +25,8 @@ COPY src ./src
 RUN pip install --no-cache-dir setuptools==84.2.1 \
  && pip install --no-cache-dir --no-deps --no-build-isolation . \
  && pip uninstall --yes setuptools \
- && chmod -R u=rwX,go=rX /app
+ && chmod -R u=rwX,go=rX /app \
+ && install -d -o 10001 -g 10001 -m 700 /data
 
 # Per-build values come last, so a new commit rebuilds only the layers below.
 ARG BUILD_TIME=""
