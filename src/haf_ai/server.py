@@ -114,13 +114,18 @@ HIVEMIND_CONCURRENCY = 4
 THREADS_IN_FLIGHT = 4
 
 
-def _check_post_id(author: str, permlink: str) -> tuple[str, str]:
-    author, permlink = (author or "").strip().lstrip("@"), (permlink or "").strip()
+def _check_account(author: str) -> str:
+    author = (author or "").strip().lstrip("@")
     if not author.isascii():  # "\u212a".lower() is "k": a look-alike must not become a name
         raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"not a Hive account name: {author!r}")
     author = author.lower()
     if not ACCOUNT_RE.match(author):
         raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"not a Hive account name: {author!r}")
+    return author
+
+
+def _check_post_id(author: str, permlink: str) -> tuple[str, str]:
+    author, permlink = _check_account(author), (permlink or "").strip()
     if not PERMLINK_RE.match(permlink):
         raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"not a permlink: {permlink!r}")
     return author, permlink
@@ -608,6 +613,37 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             return _unexpected("get_ranked_posts")
 
     @mcp.tool(annotations=READ_ONLY)
+    async def get_account_posts(author: str, limit: int = LIST_DEFAULT, nsfw: bool = False) -> CallToolResult:
+        """List one Hive account's own posts, newest first (no replies, no reblogs).
+
+        Use this for what an account posted recently or last: search_posts cannot filter by
+        author. Covers the account's newest 20 posts; limit 1-20 (default 10). NSFW-tagged posts
+        are left out unless nsfw is true.
+        """
+        try:
+            author = _check_account(author)
+            limit = _bounded(limit, 1, LIST_MAX, "limit")
+            posts = await up.hivemind_vote_free(
+                "bridge.get_account_posts",
+                with_observer({"sort": "posts", "account": author, "limit": LIST_MAX}),
+            )
+            if not isinstance(posts, list):
+                raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "hivemind returned an unexpected shape")
+            # An upstream row by anyone else is never shown as this account's.
+            own = [p for p in posts if is_usable(p) and p["author"] == author]
+            items, dropped = _snippets(own, links(), limit=limit, nsfw=nsfw)
+            return ok_result(_fit_budget({
+                "author": author,
+                "posts": items,
+                "filtered_out": dropped,
+                "note": UNTRUSTED_NOTE,
+            }, limit))
+        except HafAiError as exc:
+            return exc.to_result()
+        except Exception:
+            return _unexpected("get_account_posts")
+
+    @mcp.tool(annotations=READ_ONLY)
     async def similar_posts(
         author: str, permlink: str, limit: int = LIST_DEFAULT, nsfw: bool = False, sort: SearchSort = "relevance"
     ) -> CallToolResult:
@@ -677,7 +713,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
         posts (votes and payout, each capped). When few close matches are from the last year,
         the closest posts of the last 90 days are searched for as well and mixed in below the
         best matches; the result then has recent_posts_searched_days. sort "recent" lists the
-        same posts, those included, newest first.
+        same posts, those included, newest first; for one author's posts use get_account_posts.
         since/until (a date like 2026-09-30 or an ISO date-time; UTC when no zone is given)
         search only posts created in that range instead, at most 92 days wide; a bare until date
         includes that day, with since alone the range ends now, and with until alone it starts

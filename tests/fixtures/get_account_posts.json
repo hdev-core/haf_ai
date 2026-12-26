@@ -1,0 +1,256 @@
+{
+ "jsonrpc": "2.0",
+ "result": [
+  {
+   "url": "/hive-139531/@blocktrades/haf-api-stack-1-28-8-release-notes-changes-since-1-28-6",
+   "body": "![blocktrades update.png](https://images.hive.blog/DQmSihw8Kz4U7TuCQa98DDdCzqbqPFRumuVWAbareiYZW1Z/blocktrades%20update.png)\n\nThis report is written for several kinds of readers: people who use Hive apps and wallets, developers building on Hive, and API node operators. Most readers will only need some of it, so feel free to skip the sections that don't apply to you. \n\nThere were too many changes this time, so the initial version was written by scanning the commit history using AI, then reviewed and modified by the devs who worked on the changes. It includes most changes to hived, HAF, the HAF apps and the haf\\_api\\_node deployment stack between the 1.28.6 release (2026-05-04) and the 1.28.8 release (tagged yesterday, deployed today). hive and haf also had a small 1.28.7 hotfix tag (2026-07-10); its changes are included here and marked [1.28.7].\n\n## Scope\n\n| Repo | Role | Commits 1.28.6..1.28.8 |\n| --- | --- | --- |\n| hive | hived blockchain node, cli\\_wallet | 224 |\n| haf | sql\\_serializer plugin, hive\\_fork\\_manager extension, HAF image | 65 |\n| hivemind | Social / condenser API app | 37 |\n| HAfAH | Account history API app | 14 |\n| balance\\_tracker | Balances, vesting, transfer stats app | 79 |\n| reputation\\_tracker | Reputation app | 27 |\n| haf\\_block\\_explorer | Block explorer backend app | 82 |\n| nft\\_tracker | NFT app | 18 |\n| hivesense | Semantic search (embeddings) app | 38 |\n| haf\\_api\\_node | Docker Compose stack for API nodes | 67 |\n\n## Read first: what an upgrade f",
+   "depth": 0,
+   "stats": {
+    "gray": false,
+    "hide": false,
+    "flag_weight": 2.0,
+    "total_votes": 1026
+   },
+   "title": "HAF API stack 1.28.8 release notes: changes since 1.28.6",
+   "author": "blocktrades",
+   "payout": 49.186,
+   "created": "2026-10-06T22:50:54",
+   "reblogs": 24,
+   "replies": [],
+   "updated": "2026-10-06T22:50:54",
+   "category": "hive-139531",
+   "children": 27,
+   "permlink": "haf-api-stack-1-28-8-release-notes-changes-since-1-28-6",
+   "community": "hive-139531",
+   "payout_at": "2026-10-13T22:50:54",
+   "blacklists": [],
+   "is_paidout": true,
+   "author_role": "mod",
+   "net_rshares": 649733495098274,
+   "percent_hbd": 10000,
+   "active_votes": [
+    {
+     "voter": "xeldal",
+     "rshares": 2532852101655
+    },
+    {
+     "voter": "adol",
+     "rshares": 852948438050
+    }
+   ],
+   "author_title": "",
+   "beneficiaries": [],
+   "json_metadata": {
+    "app": "hiveblog/0.1",
+    "tags": [
+     "hive-139531",
+     "hive",
+     "blockchain",
+     "software",
+     "blocktrades"
+    ],
+    "image": [
+     "https://images.hive.blog/DQmSihw8Kz4U7TuCQa98DDdCzqbqPFRumuVWAbareiYZW1Z/blocktrades%20update.png"
+    ],
+    "links": [
+     "https://gitlab.syncad.com/hive/hive/-/commit/b31dd12269"
+    ],
+    "format": "markdown",
+    "description": "Hive stack 1.28.8 released: Changes to hived, HAF, HAF apps and the HAF API server stack in past 6 months"
+   },
+   "community_title": "HiveDevs",
+   "author_reputation": 79.82,
+   "author_payout_value": "24.607 HBD",
+   "max_accepted_payout": "1000000.000 HBD",
+   "curator_payout_value": "24.579 HBD",
+   "pending_payout_value": "0.000 HBD"
+  },
+  {
+   "url": "/hive-139531/@blocktrades/release-of-new-haf-api-stack-1286-next-week",
+   "body": "![blocktrades update.png](https://images.hive.blog/DQmSihw8Kz4U7TuCQa98DDdCzqbqPFRumuVWAbareiYZW1Z/blocktrades%20update.png)\n\nIt has been quite a while since I've made a post, but it doesn't mean the BlockTrades team hasn't been busy, quite the opposite. \n\nThe reason I haven't posted is I've been personally swamped with work since I started using Claude Code back in mid November, working around 12-14 hours a day, 7 days a week (something I haven't done since back in my early twenties when I started my first company).\n\nUsually I report on the whole teams work, but it has been a long time since my last report, and it would take a huge post just to summarize what other team members have done. So mostly this is a report on the US programming team's work (which is just me and efrias).\n\n### Moving from coding to clauding \n\nOur team had previously been using other AI tools like Github Copilot to assist with coding, but the gains, while substantial, weren't impressive enough to suck me back into full-time (or perhaps more accurately \"overtime\") programming again. \n\nBut then I read an article that recommended Claude Code, and when I mentioned it to efrias, he said he had already bought a personal license and switched to it,  and he said it was much better than Copilot, so I decided to give it a try (Copilot was $10/month, Claude Code was $200/month).\n\nOnce I started working with Claude Code, I realized just how much we could potentially accelerate our work (10x or more faster), and al",
+   "depth": 0,
+   "stats": {
+    "gray": false,
+    "hide": false,
+    "flag_weight": 2.0,
+    "total_votes": 848
+   },
+   "title": "Release of new HAF API stack 1.28.6 next week",
+   "author": "blocktrades",
+   "payout": 62.547,
+   "created": "2026-04-10T23:18:03",
+   "reblogs": 30,
+   "replies": [],
+   "updated": "2026-04-10T23:18:03",
+   "category": "hive-139531",
+   "children": 47,
+   "permlink": "release-of-new-haf-api-stack-1286-next-week",
+   "community": "hive-139531",
+   "payout_at": "2026-04-17T23:18:03",
+   "blacklists": [],
+   "is_paidout": true,
+   "author_role": "mod",
+   "net_rshares": 675350931493784,
+   "percent_hbd": 10000,
+   "active_votes": [
+    {
+     "voter": "abit",
+     "rshares": 32087009707000
+    },
+    {
+     "voter": "adm",
+     "rshares": 26915673526915
+    }
+   ],
+   "author_title": "",
+   "beneficiaries": [],
+   "json_metadata": {
+    "app": "peakd/2026.4.3",
+    "tags": [
+     "hive",
+     "blockchain",
+     "software",
+     "blocktrades"
+    ],
+    "image": [
+     "https://images.hive.blog/DQmSihw8Kz4U7TuCQa98DDdCzqbqPFRumuVWAbareiYZW1Z/blocktrades%20update.png"
+    ],
+    "users": [],
+    "format": "markdown"
+   },
+   "community_title": "HiveDevs",
+   "author_reputation": 79.82,
+   "author_payout_value": "31.286 HBD",
+   "max_accepted_payout": "1000000.000 HBD",
+   "curator_payout_value": "31.261 HBD",
+   "pending_payout_value": "0.000 HBD"
+  },
+  {
+   "url": "/hive-139531/@blocktrades/haf-api-server-stack-ready-to-be-released-11-3-2025",
+   "body": "![blocktrades update.png](https://images.hive.blog/DQmSihw8Kz4U7TuCQa98DDdCzqbqPFRumuVWAbareiYZW1Z/blocktrades%20update.png)\n\n## Release of HAF API server stack (version 1.28.3)\n\nAs many of you already know, we recently released 1.28.3 of hived with the hardfork scheduled for November 19th.\n\nTomorrow, as a followup, we’re releasing the corresponding version 1.28.3 of the HAF API server stack. This is the set of software used by Hive API servers to support the various Hive APIs such as hafah, hivemind, balance tracker, reputation tracker, block explorer, nft tracker, hivesense, and hafsql (optional install). \n\n**If you’re planning to replay the API stack manually, you should begin updating your API server to the new stack ASAP to allow plenty of time before the hardfork happens. We will also be releasing a ZFS snapshot in the next few days for those who want to avoid an expensive replay. I’ll post details in a comment below this post when the snapshot is available.**\n\n#### New hive profile for witnesses in docker compose scripts\n\nAs a side note, we also added a `hive` profile to the haf_api_node docker compose scripts that allows configuring just a hived witness node (including a price feed). This has only been lightly tested so far, so feedback is welcome.\n\n## Server Updates\n\nWe’ve already updated our “develop and test” API node, https://api.syncad.com, to the new stack and we will complete updating api.hive.blog to the new stack in the next day or two.\n\n**If you support a Hi",
+   "depth": 0,
+   "stats": {
+    "gray": false,
+    "hide": false,
+    "flag_weight": 0.0,
+    "total_votes": 1021
+   },
+   "title": "HAF API server stack ready to be released 11/3/2025",
+   "author": "blocktrades",
+   "payout": 118.619,
+   "created": "2025-11-03T00:13:00",
+   "reblogs": 26,
+   "replies": [],
+   "updated": "2025-11-03T00:13:00",
+   "category": "hive-139531",
+   "children": 17,
+   "permlink": "haf-api-server-stack-ready-to-be-released-11-3-2025",
+   "community": "hive-139531",
+   "payout_at": "2025-11-10T00:13:00",
+   "blacklists": [],
+   "is_paidout": true,
+   "author_role": "mod",
+   "net_rshares": 594185783593348,
+   "percent_hbd": 10000,
+   "active_votes": [
+    {
+     "voter": "abit",
+     "rshares": 27276738480801
+    },
+    {
+     "voter": "adm",
+     "rshares": 25474633586881
+    }
+   ],
+   "author_title": "",
+   "beneficiaries": [],
+   "json_metadata": {
+    "app": "hiveblog/0.1",
+    "tags": [
+     "hive-139531",
+     "hive",
+     "blockchain",
+     "software",
+     "blocktrades"
+    ],
+    "image": [
+     "https://images.hive.blog/DQmSihw8Kz4U7TuCQa98DDdCzqbqPFRumuVWAbareiYZW1Z/blocktrades%20update.png"
+    ],
+    "links": [
+     "https://api.syncad.com"
+    ],
+    "format": "markdown"
+   },
+   "community_title": "HiveDevs",
+   "author_reputation": 79.82,
+   "author_payout_value": "59.340 HBD",
+   "max_accepted_payout": "1000000.000 HBD",
+   "curator_payout_value": "59.279 HBD",
+   "pending_payout_value": "0.000 HBD"
+  },
+  {
+   "url": "/hive-139531/@blocktrades/improving-hive-s-semantic-search-performance",
+   "body": "![blocktrades update.png](https://images.hive.blog/DQmSihw8Kz4U7TuCQa98DDdCzqbqPFRumuVWAbareiYZW1Z/blocktrades%20update.png)\n\n[HiveSense](https://gitlab.syncad.com/hive/hivesense) is a HAF app that creates semantic embeddings for Hive posts. These embeddings will be used by the new HiveSense API calls to find posts that are similar to each other and to find posts that match a user’s search request.\n\nA while back, one of our devs posted on the early work we did developing a semantic search API server for hive posts called HiveSense. \n\nToday’s post describes the follow-on work in the past 2.5 months as we prepare for an official release of HiveSense as part of the standard HAF API stack, so this post assumes you’ve previously read [the original post about HiveSense](https://hive.blog/hive-139531/@thebeedevs/hivesense-why-nothing-worked-at-first-and-what-we-did-about-it). \n\nThis post is even more technical than the previous one, so the primary audience is devs interested in practical considerations associated with using semantic search in their apps or who would like to contribute to HiveSense development in the future.\n\n### Performance Optimizations\n\n* Use Ollama’s batch API to generate multiple embeddings in a single call\n* Add support for, and default to, using 16 bit precision floating point vectors. This reduced the 768-dimension embeddings table size from 100GB to 50GB.\n* Use PySBD for sentence detection instead of spacy (smaller)\n* Dramatically reduced size of docker imag",
+   "depth": 0,
+   "stats": {
+    "gray": false,
+    "hide": false,
+    "flag_weight": 0.0,
+    "total_votes": 869
+   },
+   "title": "Improving Hive’s semantic search performance",
+   "author": "blocktrades",
+   "payout": 166.574,
+   "created": "2025-08-01T21:58:48",
+   "reblogs": 21,
+   "replies": [],
+   "updated": "2025-08-01T21:58:48",
+   "category": "hive-139531",
+   "children": 31,
+   "permlink": "improving-hive-s-semantic-search-performance",
+   "community": "hive-139531",
+   "payout_at": "2025-08-08T21:58:48",
+   "blacklists": [],
+   "is_paidout": true,
+   "author_role": "mod",
+   "net_rshares": 561038625025596,
+   "percent_hbd": 10000,
+   "active_votes": [
+    {
+     "voter": "smooth",
+     "rshares": 147547687191963
+    },
+    {
+     "voter": "adm",
+     "rshares": 24944525502384
+    }
+   ],
+   "author_title": "",
+   "beneficiaries": [],
+   "json_metadata": {
+    "app": "hiveblog/0.1",
+    "tags": [
+     "hive-139531",
+     "hive",
+     "blockchain",
+     "software",
+     "blocktrades"
+    ],
+    "image": [
+     "https://images.hive.blog/DQmSihw8Kz4U7TuCQa98DDdCzqbqPFRumuVWAbareiYZW1Z/blocktrades%20update.png"
+    ],
+    "links": [
+     "https://gitlab.syncad.com/hive/hivesense"
+    ],
+    "format": "markdown"
+   },
+   "community_title": "HiveDevs",
+   "author_reputation": 79.82,
+   "author_payout_value": "83.332 HBD",
+   "max_accepted_payout": "1000000.000 HBD",
+   "curator_payout_value": "83.242 HBD",
+   "pending_payout_value": "0.000 HBD"
+  }
+ ],
+ "id": 1
+}
