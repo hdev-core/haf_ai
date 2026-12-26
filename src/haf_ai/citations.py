@@ -29,14 +29,19 @@ followed link, never for a fetch), from a browser User-Agent that is not on the 
 and not a prefetch. Everything else that GETs the link is counted as `automated` (link previews,
 agents fetching the page, crawlers, scripts); HEAD requests are not counted. A reader is the
 rate-limit bucket, widened to its /48 for IPv6 (as the search breaker counts clients): one reader
-counts once per post per UTC day, and at most READER_DAY_MAX readers' and AUTOMATED_DAY_MAX
-automated clicks a day. That memory is kept in this process only and is gone on restart.
+counts once per post per UTC day, and each reader at most READER_DAY_MAX reader and
+AUTOMATED_DAY_MAX automated clicks a day. That memory is kept in this process only (as digests
+under a per-process key, never addresses) and is gone on restart.
+
+Next to the clicks, each day stores `reader_days` per client: how many distinct readers clicked
+that day. Clicks far above reader-days mean a few addresses clicking a lot.
 
 What still gets past: anything sending those headers (they are the caller's to choose, so a
 script can pose as a browser) on links HAF AI really returned, up to the daily cap per address;
-someone with many addresses multiplies that. What is missed: links copied as text, browsers or
-extensions that strip the Sec-Fetch headers, and some in-app browsers whose User-Agent names
-their app (Telegram, WhatsApp, Baidu).
+someone with many addresses multiplies that, which reader_days then shows as one reader each.
+What is missed: links copied as text, browsers or extensions that strip the Sec-Fetch headers,
+and some in-app browsers whose User-Agent names their app (Telegram, WhatsApp, Baidu) or
+contains "bot" (some phone models).
 """
 
 from __future__ import annotations
@@ -85,18 +90,21 @@ TAGS = frozenset({tag for _, tag in CLIENT_TAGS} | {OTHER})
 CLIENT_TAG: ContextVar[str] = ContextVar("haf_ai_client_tag", default=OTHER)
 
 READER, AUTOMATED = "reader", "automated"
+# The stored kind counting distinct readers per day and client (summed over a week: reader-days).
+READER_DAYS = "reader_days"
 DB_NAME = "clicks.sqlite3"
 KEY_NAME = "resolver.key"
 # 9 bytes of HMAC-SHA256, base64url: 12 characters.
 SIGNATURE_BYTES = 9
 SIGNATURE_RE = re.compile(r"\A[A-Za-z0-9_-]{12}\Z")
-# Clicks one reader may have counted a day. A person following citations rarely opens 20 a day;
-# the caps also bound the day's memory per reader, so a flood of addresses fills it slowly.
-READER_DAY_MAX = 20
-AUTOMATED_DAY_MAX = 50
+# Clicks one reader may have counted a day. A person rarely opens more than a few citations a
+# day; a low cap keeps one address from adding much. The caps also bound the day's memory per
+# reader, so a flood of addresses fills it slowly.
+READER_DAY_MAX = 5
+AUTOMATED_DAY_MAX = 20
 # Distinct (reader, post, kind) a day kept for counting each once. Past it a click is not
-# counted (logged once a day): an undercount, never an inflated total. With the caps above, one
-# reader holds at most 70, so filling it takes about 3,000 distinct readers in a day.
+# counted, and no new reader is remembered (logged once a day): an undercount, never an inflated
+# total. With the caps above, one reader holds at most 25 entries.
 DEDUPE_MAX = 200_000
 # User agents that announce a program, not a person. Browser user agents start with Mozilla/
 # and contain none of these.
@@ -175,27 +183,43 @@ def classify(method: str, headers: Mapping[str, str]) -> str | None:
     return AUTOMATED
 
 
-def load_key(data_dir: str) -> bytes:
-    """The signing key: read from (or created in) data_dir, readable by the service alone. Without
-    a usable directory a key for this process only (logged): links stop counting on restart."""
+def load_key(data_dir: str, name: str = KEY_NAME) -> bytes:
+    """A key (the link-signing one by default): read from (or created in) data_dir, readable by
+    the service alone. Without a usable directory a key for this process only (logged): links
+    stop counting on restart."""
     if data_dir:
-        path = Path(data_dir) / KEY_NAME
+        path = Path(data_dir) / name
         try:
-            try:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except FileExistsError:
+            if path.exists():
                 key = path.read_bytes()
                 if len(key) >= 32:
                     return key
-                raise OSError(f"{path} holds {len(key)} bytes, not a key") from None
+                # Never a working key (a write cut short): nothing was signed with it.
+                log.warning("%s holds %d bytes, not a key; making a new one", path, len(key))
+            # Written whole to a temporary file, then put in place: a crash never leaves a short
+            # key, and of two processes starting at once the first to place its key wins.
             key = secrets.token_bytes(32)
-            with os.fdopen(fd, "wb") as out:
-                out.write(key)
+            tmp = path.with_name(f".{name}.{os.getpid()}.{secrets.token_hex(4)}")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as out:
+                    out.write(key)
+                    out.flush()
+                    os.fsync(out.fileno())
+                if path.exists():
+                    os.replace(tmp, path)  # only a short key file is there
+                else:
+                    try:
+                        os.link(tmp, path)
+                    except FileExistsError:
+                        return load_key(data_dir, name)  # another process placed its key first
+            finally:
+                tmp.unlink(missing_ok=True)
             return key
         except OSError:
-            log.exception("cannot keep the resolver key in %s; links signed now stop counting on restart", data_dir)
+            log.exception("cannot keep %s in %s; it lasts until restart", name, data_dir)
     else:
-        log.warning("HAF_AI_DATA_DIR is unset: click counts and the link key last until restart")
+        log.warning("HAF_AI_DATA_DIR is unset: %s and the counts last until restart", name)
     return secrets.token_bytes(32)
 
 
@@ -268,7 +292,8 @@ class ClickCounter:
         self._key = secrets.token_bytes(16)
         self._day: date | None = None
         self._seen: set[bytes] = set()
-        self._per_reader: dict[str, dict[str, int]] = {}
+        self._per_reader: dict[bytes, dict[str, int]] = {}
+        self._reader_clients: set[bytes] = set()
         self._warned_full = False
         self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="haf-ai-clicks")
 
@@ -278,14 +303,13 @@ class ClickCounter:
         only."""
         day = self._clock().date()
         if day != self._day:
-            self._day, self._seen, self._per_reader, self._warned_full = day, set(), {}, False
-        reader = quorum_key(bucket)
-        counts = self._per_reader.setdefault(reader, {READER: 0, AUTOMATED: 0})
-        if counts[kind] >= (READER_DAY_MAX if kind == READER else AUTOMATED_DAY_MAX):
+            self._day, self._seen, self._per_reader, self._reader_clients = day, set(), {}, set()
+            self._warned_full = False
+        reader = self._digest(quorum_key(bucket))
+        counts = self._per_reader.get(reader)
+        if counts is not None and counts[kind] >= (READER_DAY_MAX if kind == READER else AUTOMATED_DAY_MAX):
             return None
-        digest = hashlib.blake2b(
-            f"{reader}\0{author}/{permlink}\0{kind}".encode(), key=self._key, digest_size=12
-        ).digest()
+        digest = self._digest(f"{reader.hex()}\0{author}/{permlink}\0{kind}")
         if digest in self._seen:
             return None
         if len(self._seen) >= DEDUPE_MAX:
@@ -294,15 +318,27 @@ class ClickCounter:
                 self._warned_full = True
             return None
         self._seen.add(digest)
+        if counts is None:
+            counts = self._per_reader[reader] = {READER: 0, AUTOMATED: 0}
         counts[kind] += 1
         return day
+
+    def _digest(self, text: str) -> bytes:
+        return hashlib.blake2b(text.encode(), key=self._key, digest_size=12).digest()
 
     def record(self, bucket: str, author: str, permlink: str, client: str, kind: str) -> bool:
         """True when the click is counted; the write is queued, and a failed one logged."""
         day = self.admit(bucket, author, permlink, kind)
         if day is None:
             return False
-        self._writer.submit(self._write, day, client if client in TAGS else OTHER, kind)
+        client = client if client in TAGS else OTHER
+        self._writer.submit(self._write, day, client, kind)
+        if kind == READER:
+            # The reader's first counted click today for this client: one more reader-day.
+            first = self._digest(f"{quorum_key(bucket)}\0{client}")
+            if first not in self._reader_clients:
+                self._reader_clients.add(first)
+                self._writer.submit(self._write, day, client, READER_DAYS)
         return True
 
     def _write(self, day: date, client: str, kind: str) -> None:
@@ -373,8 +409,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--weeks", type=int, default=13, help="weeks to show, this one included")
     args = parser.parse_args(argv)
     data_dir = os.environ.get("HAF_AI_DATA_DIR", "").strip()
-    if not data_dir or not (Path(data_dir) / DB_NAME).exists():
-        raise SystemExit("no click store: HAF_AI_DATA_DIR is unset or holds no clicks yet")
+    if not data_dir:
+        raise SystemExit("no click store: HAF_AI_DATA_DIR is unset (clicks are counted in memory only)")
+    if not (Path(data_dir) / DB_NAME).exists():
+        raise SystemExit(
+            f"no click store in {data_dir}: no click counted yet, or the directory is not writable"
+            " (then clicks are counted in memory only: see the server's log)"
+        )
     store = ClickStore(data_dir, read_only=True)
     since = _week_start(datetime.now(UTC).date()) - timedelta(weeks=max(1, args.weeks) - 1)
     print(json.dumps(weekly(store.rows(since)), indent=2))

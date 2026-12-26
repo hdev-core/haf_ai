@@ -150,11 +150,18 @@ The block:
 # HAF_AI_HEALTHCHECK_PORT=    # 7021 once haproxy-healthchecks carries checks/haf_ai.sh
 ```
 
+With `HAF_AI_RESOLVER_URL` set (the citation resolver, see the main README), HAF AI keeps its
+link-signing key and daily click counts on the module's `haf_ai_data` volume, at `/data`. Read
+the counts with `docker compose exec haf-ai haf-ai-clicks`. Keep the volume across upgrades (it
+is named after `PROJECT_NAME`, so carry `.env` over): a new volume means a new key, and every
+link handed out before stops counting. The node's Caddy access log, if on, records each `/go`
+request with the reader's address; leave `/haf-ai-api/go/*` out of it to keep that promise.
+
 ## 8. `healthchecks/`: the agent check behind the `/status-api` row
 
 `/status-api` and Swagger UI list every container labelled `io.hive.swagger.url`.
 `haf_ai.yaml` sets that label to `/haf-ai-api/`, where HAF AI serves its OpenAPI document (the
-MCP endpoint, `/health`, `/version` and one example per tool), so it gets a Swagger page and a
+MCP endpoint, `/health`, `/version`, the citation route `/go` and one example per tool), so it gets a Swagger page and a
 status row with no other change. Swagger UI's "Try it out" sends `Origin`, so the node's site
 must be in `HAF_AI_ALLOWED_ORIGINS` (the module's default is `https://${PUBLIC_HOSTNAME}`).
 

@@ -156,8 +156,9 @@ def build_spec(tools: list[Any], git_hash: str) -> dict[str, Any]:
                     "summary": "Citation link: counts the click and redirects to the post on the operator's front end",
                     "description": (
                         "Post links take this form when HAF_AI_RESOLVER_URL is set. The redirect"
-                        " goes only to HAF_AI_FRONTEND_URL; clicks are counted per day and client,"
-                        " with no address or post stored."
+                        " goes only to HAF_AI_FRONTEND_URL. Clicks on links this server signed are"
+                        " counted per day and client; HAF AI stores no address or post (the node's"
+                        " web server access log, if on, records the request like any other)."
                     ),
                     "operationId": "go",
                     "parameters": [
@@ -166,8 +167,11 @@ def build_spec(tools: list[Any], git_hash: str) -> dict[str, Any]:
                         {"name": "permlink", "in": "path", "required": True,
                          "schema": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,255}$"}},
                         {"name": "c", "in": "query", "required": False,
-                         "description": "The client the link was returned to (a fixed list; others count as 'other')",
+                         "description": "The client the link was returned to (one of a fixed list)",
                          "schema": {"type": "string"}},
+                        {"name": "s", "in": "query", "required": False,
+                         "description": "This server's signature of the post and c; unsigned clicks are not counted",
+                         "schema": {"type": "string", "pattern": "^[A-Za-z0-9_-]{12}$"}},
                     ],
                     "responses": {
                         "302": {"description": "To the post on the front end (Location header)"},

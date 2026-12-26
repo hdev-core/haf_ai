@@ -13,6 +13,7 @@ from haf_ai.citations import (
     AUTOMATED,
     KEY_NAME,
     READER,
+    READER_DAYS,
     ClickCounter,
     ClickStore,
     Links,
@@ -198,7 +199,7 @@ def test_go_redirects_to_the_configured_front_end_only(tmp_path) -> None:
         slash = client.get(f"{GO}/", headers={"Host": "evil.example"}, follow_redirects=False)
     assert resp.status_code == 302 and head.status_code == 302
     assert resp.headers["location"] == f"https://front.example/@{ROOT[0]}/{ROOT[1]}"
-    assert resp.headers["cache-control"] == "no-store"
+    assert resp.headers["cache-control"] == "no-store" and resp.headers["x-robots-tag"] == "noindex"
     # A trailing slash is served too, not redirected by Starlette to an address built from Host.
     assert slash.status_code == 302 and slash.headers["location"] == resp.headers["location"]
 
@@ -240,7 +241,7 @@ def test_a_reader_counts_once_a_day_per_post(tmp_path, counters) -> None:
         for _ in range(3):
             assert client.get(signed(tmp_path), headers=READER_HEADERS, follow_redirects=False).status_code == 302
         client.get(signed(tmp_path, permlink="another-post"), headers=READER_HEADERS, follow_redirects=False)
-    assert counts(tmp_path, counters) == {("claude-ai", READER): 2}
+    assert counts(tmp_path, counters) == {("claude-ai", READER): 2, ("claude-ai", READER_DAYS): 1}
 
 
 @pytest.mark.parametrize(
@@ -272,7 +273,7 @@ def test_the_key_survives_a_restart(tmp_path, counters) -> None:
         link = tool(client, "get_posts", {"ids": [f"{ROOT[0]}/{ROOT[1]}"]})["posts"][0]["link"]
     with make_client(FakeNode(), resolver_url=RESOLVER, data_dir=str(tmp_path)) as client:
         client.get(link.removeprefix(RESOLVER), headers=READER_HEADERS, follow_redirects=False)
-    assert counts(tmp_path, counters) == {("other", READER): 1}
+    assert counts(tmp_path, counters) == {("other", READER): 1, ("other", READER_DAYS): 1}
     assert (tmp_path / KEY_NAME).stat().st_size == 32
 
 
@@ -283,7 +284,7 @@ def test_readers_behind_the_proxy_count_apart(tmp_path, counters) -> None:
             client.get(signed(tmp_path, client="other"), headers={**READER_HEADERS, "X-Real-IP": address},
                        follow_redirects=False)
     # Two IPv4 readers, and one IPv6 reader: both addresses are in one /48.
-    assert counts(tmp_path, counters) == {("other", READER): 3}
+    assert counts(tmp_path, counters) == {("other", READER): 3, ("other", READER_DAYS): 3}
 
 
 @pytest.mark.parametrize(
@@ -300,6 +301,8 @@ def test_readers_behind_the_proxy_count_apart(tmp_path, counters) -> None:
         {**READER_HEADERS, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"},
         {"User-Agent": CHROME},  # no Sec-Fetch headers
         {**READER_HEADERS, "Sec-Fetch-Dest": "iframe"},
+        {**READER_HEADERS, "Sec-Fetch-Mode": "no-cors"},  # Dest document alone is not enough
+        {**READER_HEADERS, "User-Agent": "Mozilla/5.0 (compatible; Googlebot/2.1)"},
     ],
 )
 def test_programs_previews_and_prefetches_count_as_automated(tmp_path, counters, headers: dict[str, str]) -> None:
@@ -312,7 +315,9 @@ def test_a_preview_and_the_reader_both_count(tmp_path, counters) -> None:
     with make_client(FakeNode(), resolver_url=RESOLVER, data_dir=str(tmp_path)) as client:
         client.get(signed(tmp_path), headers={"User-Agent": "Slackbot 1.0"}, follow_redirects=False)
         client.get(signed(tmp_path), headers=READER_HEADERS, follow_redirects=False)
-    assert counts(tmp_path, counters) == {("claude-ai", AUTOMATED): 1, ("claude-ai", READER): 1}
+    assert counts(tmp_path, counters) == {
+        ("claude-ai", AUTOMATED): 1, ("claude-ai", READER): 1, ("claude-ai", READER_DAYS): 1,
+    }
 
 
 def test_head_and_a_disabled_resolver(tmp_path, counters) -> None:
@@ -333,7 +338,35 @@ def test_one_reader_counts_at_most_the_daily_cap(tmp_path, counters, monkeypatch
         paths = [signed(tmp_path, permlink=f"post-{i}") for i in range(6)]
         statuses = {client.get(p, headers=READER_HEADERS, follow_redirects=False).status_code for p in paths}
     assert statuses == {302}
-    assert counts(tmp_path, counters) == {("claude-ai", READER): 3}
+    assert counts(tmp_path, counters) == {("claude-ai", READER): 3, ("claude-ai", READER_DAYS): 1}
+
+
+def test_automated_clicks_have_their_own_daily_cap(tmp_path, counters, monkeypatch) -> None:
+    monkeypatch.setattr(citations, "AUTOMATED_DAY_MAX", 2)
+    with make_client(FakeNode(), resolver_url=RESOLVER, data_dir=str(tmp_path)) as client:
+        for i in range(4):
+            client.get(signed(tmp_path, permlink=f"post-{i}"), headers={"User-Agent": "curl/8"}, follow_redirects=False)
+        client.get(signed(tmp_path), headers=READER_HEADERS, follow_redirects=False)  # readers still count
+    assert counts(tmp_path, counters) == {
+        ("claude-ai", AUTOMATED): 2, ("claude-ai", READER): 1, ("claude-ai", READER_DAYS): 1,
+    }
+
+
+def test_reader_days_count_each_reader_once_a_day_per_client(monkeypatch) -> None:
+    now = [datetime(2026, 12, 21, 12, tzinfo=UTC)]
+    counter = ClickCounter(ClickStore(""), clock=lambda: now[0])
+    for reader, permlink, client in [
+        ("198.51.100.1", "p1", "claude-ai"), ("198.51.100.1", "p2", "claude-ai"),  # one reader-day
+        ("198.51.100.1", "p3", "cursor"),  # another client: its own reader-day
+        ("198.51.100.2", "p1", "claude-ai"),
+    ]:
+        counter.record(reader, "alice", permlink, client, READER)
+    now[0] = datetime(2026, 12, 22, 12, tzinfo=UTC)
+    counter.record("198.51.100.1", "alice", "p1", "claude-ai", READER)  # a new day
+    counter.flush()
+    rows = {(day, client, kind): n for day, client, kind, n in counter.store.rows(date(2000, 1, 1))}
+    assert rows[("2026-12-21", "claude-ai", READER_DAYS)] == 2 and rows[("2026-12-21", "claude-ai", READER)] == 3
+    assert rows[("2026-12-21", "cursor", READER_DAYS)] == 1 and rows[("2026-12-22", "claude-ai", READER_DAYS)] == 1
 
 
 def test_the_day_memory_caps_and_resets(monkeypatch) -> None:
@@ -341,8 +374,29 @@ def test_the_day_memory_caps_and_resets(monkeypatch) -> None:
     now = [datetime(2026, 12, 21, 23, 0, tzinfo=UTC)]
     counter = ClickCounter(ClickStore(""), clock=lambda: now[0])
     assert [counter.admit(f"198.51.100.{i}", "a", "p", READER) is not None for i in range(3)] == [True, True, False]
+    # Full: new readers are not remembered either, and no address is kept as a key.
+    assert len(counter._per_reader) == 2
+    assert all(isinstance(k, bytes) and b"198.51" not in k for k in counter._per_reader)
     now[0] = datetime(2026, 12, 22, 0, 5, tzinfo=UTC)
     assert counter.admit("198.51.100.1", "a", "p", READER) == date(2026, 12, 22)
+
+
+def test_a_short_key_file_is_replaced_and_kept(tmp_path) -> None:
+    (tmp_path / KEY_NAME).write_bytes(b"")  # a write cut short
+    key = citations.load_key(str(tmp_path))
+    assert len(key) == 32 and citations.load_key(str(tmp_path)) == key
+    assert not [p for p in tmp_path.iterdir() if p.name != KEY_NAME]  # no temporary file left
+
+
+def test_the_first_key_placed_wins(tmp_path, monkeypatch) -> None:
+    real_link = citations.os.link
+
+    def racing_link(src, dst):  # another process places its key between the check and the link
+        (tmp_path / KEY_NAME).write_bytes(b"k" * 32)
+        real_link(src, dst)
+
+    monkeypatch.setattr(citations.os, "link", racing_link)
+    assert citations.load_key(str(tmp_path)) == b"k" * 32
 
 
 def test_a_failed_write_is_logged_not_raised(caplog) -> None:
@@ -360,7 +414,7 @@ def test_an_unusable_directory_falls_back_to_memory(tmp_path, caplog) -> None:
     store = open_store(str(afile))
     assert store.path == ":memory:" and "counting in memory only" in caplog.text
     assert len(load_key(str(afile))) == 32  # a process key, logged
-    assert "cannot keep the resolver key" in caplog.text
+    assert "cannot keep resolver.key" in caplog.text
 
 
 def test_resolver_checks_signatures() -> None:
@@ -400,7 +454,10 @@ def test_counts_survive_a_restart_and_read_by_week(tmp_path, capsys, monkeypatch
 
 def test_the_report_needs_a_store(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("HAF_AI_DATA_DIR", str(tmp_path))
-    with pytest.raises(SystemExit, match="no click store"):
+    with pytest.raises(SystemExit, match="no click counted yet, or the directory is not writable"):
+        citations.main([])
+    monkeypatch.delenv("HAF_AI_DATA_DIR")
+    with pytest.raises(SystemExit, match="HAF_AI_DATA_DIR is unset"):
         citations.main([])
 
 
@@ -420,4 +477,5 @@ def test_go_stays_out_of_the_access_log() -> None:
                                  ("10.0.0.2:1", "GET", path, "1.1", 302), None)
 
     assert not _NoResolverClicks().filter(record("/go/@alice/a-post?c=x&s=y"))
+    assert not _NoResolverClicks().filter(record("/%67o/@alice/a-post"))  # same route, encoded
     assert _NoResolverClicks().filter(record("/mcp"))

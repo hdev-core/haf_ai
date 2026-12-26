@@ -379,8 +379,10 @@ def add_routes(mcp: Any, settings: Settings, resolver: Resolver) -> None:
     citation resolver /go/@author/permlink (citations.py)."""
     spec: list[bytes] = []
     trusted = TrustedProxies(settings.trusted_proxies)
+    warned_no_header = False
 
     async def go(request: Request) -> Response:
+        nonlocal warned_no_header
         author, permlink = request.path_params["author"], request.path_params["permlink"]
         target = destination(settings.frontend_url, author, permlink)
         if target is None:
@@ -393,6 +395,9 @@ def add_routes(mcp: Any, settings: Settings, resolver: Resolver) -> None:
                 client, sig = request.query_params.get("c", ""), request.query_params.get("s", "")
                 if kind is not None and resolver.signed(author, permlink, client, sig):
                     bucket = await client_bucket(request.scope, trusted)
+                    if bucket == NO_HEADER_BUCKET and not warned_no_header:
+                        log.warning("a trusted proxy sent no valid X-Real-IP; all clicks count as one reader")
+                        warned_no_header = True
                     resolver.counter.record(bucket, author, permlink, client, kind)
             except Exception:  # counting must never stop the redirect
                 log.exception("click counting failed")

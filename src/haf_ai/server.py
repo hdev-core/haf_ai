@@ -405,7 +405,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
         url: str, max_replies: int = 100, reply_chars: int = 500, exclude_low_quality: bool = False
     ) -> CallToolResult:
         """Open a Hive post from a front-end link (hive.blog, peakd.com, ecency.com, inleo.io) or
-        a citation link this server returned.
+        a citation link this server returned (while its citation links are on).
 
         Returns the post and its thread of replies, each with a link to cite. Use this when the
         user pastes a Hive link. max_replies 0-200 (default 100); reply_chars 50-2000 (default

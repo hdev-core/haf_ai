@@ -117,7 +117,7 @@ jobs:
             -H 'Sec-Fetch-Mode: navigate' -H 'Sec-Fetch-Dest: document' "$link"
           sleep 1
           docker exec smoke-go haf-ai-clicks | python3 -c "import json, sys; w = json.load(sys.stdin)[-1]; assert w['reader'] == 1 and w['by_client']['claude-code']['reader'] == 1, w"
-          docker rm -f smoke-go
+          docker rm -f smoke-go && docker volume rm smoke_data
           # The /status-api agent check, in the Alpine release the healthchecks image uses (busybox
           # wget): "up" while /health answers, "down #..." with exit 10 once the app is gone.
           check() {

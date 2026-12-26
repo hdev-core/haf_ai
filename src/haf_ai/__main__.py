@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+from urllib.parse import unquote
 
 from .config import Settings
 from .server import build_server
@@ -17,7 +18,8 @@ class _NoResolverClicks(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args
         path = args[2] if isinstance(args, tuple) and len(args) > 2 else ""
-        return not (isinstance(path, str) and path.startswith("/go/"))
+        # uvicorn logs the raw path: /%67o/... reaches the same route.
+        return not (isinstance(path, str) and unquote(path).startswith("/go/"))
 
 
 def main() -> None:
