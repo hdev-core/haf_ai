@@ -54,6 +54,9 @@ services:
       # keep redirecting.
       HAF_AI_RESOLVER_URL: ${HAF_AI_RESOLVER_URL:-}
       HAF_AI_DATA_DIR: /data
+      # Usage metrics (README: usage metrics), off unless on: daily call counts and pseudonymous
+      # weekly callers and readers on haf_ai_data. Read with `docker compose exec haf-ai haf-ai-usage`.
+      HAF_AI_METRICS: ${HAF_AI_METRICS:-off}
       HAF_AI_OBSERVER: ${HAF_AI_OBSERVER:-}
       HAF_AI_TIMEOUT_S: ${HAF_AI_TIMEOUT_S:-15}
       HAF_AI_SEARCH_TIMEOUT_S: ${HAF_AI_SEARCH_TIMEOUT_S:-15}

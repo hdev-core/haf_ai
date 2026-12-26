@@ -89,6 +89,11 @@ class Settings:
     # Where the resolver's click counts are kept (a volume in the node's stack); empty: memory
     # only, gone on restart.
     data_dir: str = ""
+    # Usage metrics (usage.py), off unless "on": calls per day, tool, outcome and client, and
+    # pseudonymous weekly callers and readers, kept in data_dir.
+    metrics: bool = False
+    # User-Agent substrings (any case) of requests the metrics leave out: our own probes.
+    metrics_ignore_ua: tuple[str, ...] = ("haf-ai-probe",)
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -118,4 +123,8 @@ class Settings:
             breaker_clients=max(2, int(_env("BREAKER_CLIENTS", "3"))),
             resolver_url=_resolver_url(_env("RESOLVER_URL", "")),
             data_dir=_env("DATA_DIR", ""),
+            metrics=_env("METRICS", "off").lower() == "on",
+            metrics_ignore_ua=tuple(
+                v.strip() for v in _env("METRICS_IGNORE_UA", "haf-ai-probe").split(",") if v.strip()
+            ),
         )

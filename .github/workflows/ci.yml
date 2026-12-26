@@ -108,7 +108,8 @@ jobs:
           # is made 0600, and a reader following a link HAF AI signed shows up in the report.
           docker run -d --name smoke-go --read-only --tmpfs /tmp --cap-drop ALL \
             --security-opt no-new-privileges:true -v smoke_data:/data -p 127.0.0.1:18001:8000 \
-            -e HAF_AI_RESOLVER_URL=http://127.0.0.1:18001 -e HAF_AI_DATA_DIR=/data "${IMAGE}:${{ steps.meta.outputs.short }}"
+            -e HAF_AI_RESOLVER_URL=http://127.0.0.1:18001 -e HAF_AI_DATA_DIR=/data -e HAF_AI_METRICS=on \
+            "${IMAGE}:${{ steps.meta.outputs.short }}"
           for i in $(seq 1 20); do curl -fsS http://127.0.0.1:18001/health && break; sleep 1; done
           test "$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' http://127.0.0.1:18001/go/@hiveio/announcing-hive)" = "302 https://hive.blog/@hiveio/announcing-hive"
           test "$(docker exec smoke-go stat -c '%a %u' /data/resolver.key)" = "600 10001"
@@ -117,6 +118,14 @@ jobs:
             -H 'Sec-Fetch-Mode: navigate' -H 'Sec-Fetch-Dest: document' "$link"
           sleep 1
           docker exec smoke-go haf-ai-clicks | python3 -c "import json, sys; w = json.load(sys.stdin)[-1]; assert w['reader'] == 1 and w['by_client']['claude-code']['reader'] == 1, w"
+          # Usage metrics on the same volume: a tools/call (a name HAF AI does not have, so no
+          # upstream is needed) shows up in haf-ai-usage as one call and one caller.
+          curl -fsS -o /dev/null -X POST http://127.0.0.1:18001/mcp -H 'Content-Type: application/json' \
+            -H 'Accept: application/json, text/event-stream' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}'
+          sleep 1
+          docker exec smoke-go haf-ai-usage --weeks 1 | python3 -c "import json, sys; w = json.load(sys.stdin)[-1]; assert w['calls'] == 1 and w['callers']['distinct'] == 1 and 'unknown' in w['calls_by_tool'], w"
+          test "$(docker exec smoke-go stat -c '%a %u' /data/usage.key)" = "600 10001"
           docker rm -f smoke-go && docker volume rm smoke_data
           # The /status-api agent check, in the Alpine release the healthchecks image uses (busybox
           # wget): "up" while /health answers, "down #..." with exit 10 once the app is gone.
