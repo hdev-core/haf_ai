@@ -388,6 +388,50 @@ def test_a_short_key_file_is_replaced_and_kept(tmp_path) -> None:
     assert not [p for p in tmp_path.iterdir() if p.name != KEY_NAME]  # no temporary file left
 
 
+def test_a_new_key_leaves_no_temporary_file(tmp_path) -> None:
+    key = citations.load_key(str(tmp_path))
+    assert [p.name for p in tmp_path.iterdir()] == [KEY_NAME] and (tmp_path / KEY_NAME).read_bytes() == key
+
+
+def test_without_hard_links_the_key_is_still_kept(tmp_path, monkeypatch) -> None:
+    def no_link(src, dst):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(citations.os, "link", no_link)
+    key = citations.load_key(str(tmp_path))
+    assert citations.load_key(str(tmp_path)) == key and [p.name for p in tmp_path.iterdir()] == [KEY_NAME]
+
+
+def test_a_key_path_that_never_settles_falls_back_without_crashing(tmp_path, monkeypatch, caplog) -> None:
+    def taken(src, dst):  # e.g. a dangling link: not readable, and linking onto it fails
+        raise FileExistsError(17, "File exists")
+
+    monkeypatch.setattr(citations.os, "link", taken)
+    assert len(citations.load_key(str(tmp_path))) == 32
+    assert "keeps changing" in caplog.text and not list(tmp_path.iterdir())
+
+
+def test_a_short_key_replaced_by_another_process_is_kept(tmp_path, monkeypatch) -> None:
+    (tmp_path / KEY_NAME).write_bytes(b"abc")
+    real_fsync = citations.os.fsync
+
+    def racing_fsync(fd):  # another process puts its key in place while this one writes
+        real_fsync(fd)
+        (tmp_path / KEY_NAME).write_bytes(b"k" * 32)
+
+    monkeypatch.setattr(citations.os, "fsync", racing_fsync)
+    assert citations.load_key(str(tmp_path)) == b"k" * 32
+    assert (tmp_path / KEY_NAME).read_bytes() == b"k" * 32
+
+
+def test_go_warns_once_when_the_proxy_sends_no_address(tmp_path, caplog) -> None:
+    on = {"resolver_url": RESOLVER, "data_dir": str(tmp_path), "trusted_proxies": ("203.0.113.5",)}
+    with make_client(FakeNode(), **on) as client:
+        for _ in range(3):
+            client.get(signed(tmp_path), headers=READER_HEADERS, follow_redirects=False)
+    assert caplog.text.count("all clicks count as one reader") == 1
+
+
 def test_the_first_key_placed_wins(tmp_path, monkeypatch) -> None:
     real_link = citations.os.link
 

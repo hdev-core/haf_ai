@@ -188,39 +188,65 @@ def load_key(data_dir: str, name: str = KEY_NAME) -> bytes:
     the service alone. Without a usable directory a key for this process only (logged): links
     stop counting on restart."""
     if data_dir:
-        path = Path(data_dir) / name
         try:
-            if path.exists():
-                key = path.read_bytes()
-                if len(key) >= 32:
-                    return key
-                # Never a working key (a write cut short): nothing was signed with it.
-                log.warning("%s holds %d bytes, not a key; making a new one", path, len(key))
-            # Written whole to a temporary file, then put in place: a crash never leaves a short
-            # key, and of two processes starting at once the first to place its key wins.
-            key = secrets.token_bytes(32)
-            tmp = path.with_name(f".{name}.{os.getpid()}.{secrets.token_hex(4)}")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                with os.fdopen(fd, "wb") as out:
-                    out.write(key)
-                    out.flush()
-                    os.fsync(out.fileno())
-                if path.exists():
-                    os.replace(tmp, path)  # only a short key file is there
-                else:
-                    try:
-                        os.link(tmp, path)
-                    except FileExistsError:
-                        return load_key(data_dir, name)  # another process placed its key first
-            finally:
-                tmp.unlink(missing_ok=True)
-            return key
+            return _kept_key(Path(data_dir) / name)
         except OSError:
             log.exception("cannot keep %s in %s; it lasts until restart", name, data_dir)
     else:
         log.warning("HAF_AI_DATA_DIR is unset: %s and the counts last until restart", name)
     return secrets.token_bytes(32)
+
+
+def _read_key(path: Path) -> bytes | None:
+    """The file's bytes; None when there is no file (or only a dangling link)."""
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _write_new(path: Path, key: bytes) -> None:
+    """Creates `path` (never an existing file), readable by the service alone, and syncs it."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        out.write(key)
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def _kept_key(path: Path) -> bytes:
+    """The key in `path`, placed there whole if there is none: written to a temporary file first,
+    so a crash never leaves a short key, and of two processes starting at once the first to place
+    its key wins (the other reads it)."""
+    for _ in range(3):
+        old = _read_key(path)
+        if old is not None and len(old) >= 32:
+            return old
+        if old is not None:
+            # Never a working key (a write cut short): nothing was signed with it.
+            log.warning("%s holds %d bytes, not a key; making a new one", path, len(old))
+        key = secrets.token_bytes(32)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}")
+        try:
+            _write_new(tmp, key)
+            if old is not None:
+                if len(_read_key(path) or b"") >= 32:
+                    continue  # another process replaced the short file meanwhile: read its key
+                os.replace(tmp, path)
+                return key
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                continue  # another process placed its key first (or a dangling link is there)
+            except OSError:  # no hard links on this filesystem: create the file in place
+                try:
+                    _write_new(path, key)
+                except FileExistsError:
+                    continue
+            return key
+        finally:
+            tmp.unlink(missing_ok=True)
+    raise OSError(f"{path} keeps changing or cannot be read as a key")
 
 
 class ClickStore:
