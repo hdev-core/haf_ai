@@ -139,7 +139,8 @@ The block:
 # HAF_AI_VERSION=${HIVE_API_NODE_VERSION}
 # HAF_AI_OBSERVER=            # account whose mute lists filter results
 # HAF_AI_FRONTEND_URL=https://hive.blog
-# HAF_AI_RESOLVER_URL=        # https://<site>/haf-ai-api: count citation clicks (README: the citation resolver)
+# HAF_AI_RESOLVER_URL=        # https://<site>/haf-ai-api: count citation clicks (README: the citation resolver;
+                              # needs Caddy to set X-Real-IP and an image that has the resolver)
 # HAF_AI_HAF_STATS_URL=http://haproxy:7016   # with the haf-stats profile on
 # HAF_AI_RATE_LIMIT_PER_MIN=60
 # HAF_AI_SEARCH_RATE_LIMIT_PER_MIN=10

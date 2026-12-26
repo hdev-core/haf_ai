@@ -156,28 +156,41 @@ Unset and empty both mean the default. An upstream is switched off with `off`.
 Proposal #391 promises 500 citation click-throughs a week, so the clicks have to be seen. With
 `HAF_AI_RESOLVER_URL` set, the `link` and `citation` of every post a tool returns (replies in a
 thread excepted: they keep direct links, so a thread's size budget is unchanged) become
-`<HAF_AI_RESOLVER_URL>/go/@author/permlink?c=<client>`. That route counts the click and
-redirects (302) to the post on `HAF_AI_FRONTEND_URL`, the only place it ever redirects to: the
-author and permlink must have the shapes HAF AI returns, or it answers 404.
+`<HAF_AI_RESOLVER_URL>/go/@author/permlink?c=<client>&s=<signature>`. That route redirects
+(302) to the post on `HAF_AI_FRONTEND_URL`, the only place it ever redirects to: the author and
+permlink must have the shapes HAF AI returns, or it answers 404. It counts the click only when
+`s` is the signature HAF AI made for that post and client (an HMAC with a key kept in
+`HAF_AI_DATA_DIR/resolver.key`), so made-up links and edited `c` values redirect but count
+nothing. `resolve_url` accepts these links too.
 
 - **Stored:** per UTC day, client and kind, a count. No address, post or user agent. `c` comes
   from a fixed list (claude-ai, claude-code, cursor, chatgpt, haf-ai-ui, vscode, other), mapped
-  from the User-Agent of the tool call that returned the link.
+  from the User-Agent of the tool call that returned the link. HAF AI's own access log leaves
+  out `/go` requests; the node's Caddy access log, if turned on, still records them like any
+  other request.
 - **Reader or automated:** a browser following a link (`Sec-Fetch-Mode: navigate`,
   `Sec-Fetch-Dest: document`, a browser User-Agent not on the automated list, no prefetch)
   counts as a reader; anything else that GETs it (link previews, agents fetching the page,
-  scripts) as automated. HEAD is not counted. One reader (an address, or an IPv6 /64) counts
-  once a day per post, and at most 30 clicks a minute; past that the link still redirects.
+  scripts) as automated. HEAD is not counted. One reader (an IPv4 address, or an IPv6 /48)
+  counts once a day per post and at most 20 times a day in all (automated: 50); past that the
+  link still redirects. The per-post memory is kept for the day only, in the process.
 - **Still counted wrongly:** headless browsers driven by programs, previewers posing as
   browsers, one person on many addresses. **Missed:** links copied as text, browsers that strip
   the `Sec-Fetch` headers.
 - **Read:** `haf-ai-clicks [--weeks N]` prints the weekly totals (ISO weeks, UTC) as JSON; in
   the node's stack, `docker compose exec haf-ai haf-ai-clicks`. There is no HTTP endpoint.
-- **Off again:** unset `HAF_AI_RESOLVER_URL`. Links go straight to the front end, and the
-  `/go` links already handed out keep redirecting, uncounted.
+- **Off again:** unset `HAF_AI_RESOLVER_URL`. Links go straight to the front end, the `/go`
+  links already handed out keep redirecting, uncounted, and `resolve_url` no longer takes them
+  (the post's front-end link still works).
+- **Behind Caddy:** the reader is taken from `X-Real-IP`, as for the rate limit (see
+  `deploy/haf_api_node/README.md`). Where Caddy does not set it, every click is one reader (the
+  daily caps stop counting early) or, if the caller's header is passed on, one machine can pose
+  as many readers.
 
-The resolver adds about 45 characters to each post's link, which appears twice (`link` and
-`citation`).
+The resolver lengthens each post's link, which appears twice (`link` and `citation`), by the
+difference between the two addresses plus about 30 characters (`/go`, `?c=<client>`,
+`&s=<12 characters>`): about 55 on a node such as `https://<node>/haf-ai-api` linking to
+`https://hive.blog`.
 
 ## Run
 

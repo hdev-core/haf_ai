@@ -20,7 +20,7 @@ from mcp.types import CallToolResult, ToolAnnotations
 from pydantic import Field
 
 from . import __version__, ranking
-from .citations import CLIENT_TAG, Links
+from .citations import CLIENT_TAG, Links, Resolver
 from .config import Settings
 from .controls import CircuitBreaker, InFlightBudget, SearchRunner, TTLCache
 from .errors import ErrorCode, HafAiError, ok_result
@@ -288,13 +288,14 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
     def links() -> Links:
         """This call's links: read in the tool's own task, where the HTTP layer set the client
         tag (worker threads do not see it)."""
-        return Links(settings.frontend_url, settings.resolver_url, CLIENT_TAG.get())
+        return resolver.links(CLIENT_TAG.get())
 
     def with_observer(params: dict[str, Any]) -> dict[str, Any]:
         if settings.observer:
             params["observer"] = settings.observer
         return params
 
+    resolver = Resolver(settings.frontend_url, settings.resolver_url, settings.data_dir)
     search_cache = TTLCache(settings.cache_ttl_s, settings.cache_max_entries)
     similar_cache = TTLCache(settings.cache_ttl_s, settings.cache_max_entries)
     breaker = CircuitBreaker(trip_clients=settings.breaker_clients)
@@ -397,7 +398,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             if not handed_off:
                 threads_in_flight.release()
 
-    add_routes(mcp, settings)
+    add_routes(mcp, settings, resolver)
 
     @mcp.tool(annotations=READ_ONLY)
     async def resolve_url(

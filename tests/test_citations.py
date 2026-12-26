@@ -11,13 +11,18 @@ import pytest
 from haf_ai import citations
 from haf_ai.citations import (
     AUTOMATED,
+    KEY_NAME,
     READER,
     ClickCounter,
     ClickStore,
     Links,
+    Resolver,
     classify,
     client_tag,
     destination,
+    load_key,
+    open_store,
+    signature,
     weekly,
 )
 from haf_ai.config import _resolver_url
@@ -35,7 +40,31 @@ READER_HEADERS = {
 GO = f"/go/@{ROOT[0]}/{ROOT[1]}"
 
 
-def counts(data_dir: Any) -> dict[tuple[str, str], int]:
+@pytest.fixture(autouse=True)
+def counters(monkeypatch) -> list[ClickCounter]:
+    """Every ClickCounter made during a test, so its queued writes can be awaited."""
+    made: list[ClickCounter] = []
+    original = ClickCounter.__init__
+
+    def init(self: ClickCounter, *args: Any, **kwargs: Any) -> None:
+        original(self, *args, **kwargs)
+        made.append(self)
+
+    monkeypatch.setattr(ClickCounter, "__init__", init)
+    return made
+
+
+def signed(data_dir: Any, author: str = ROOT[0], permlink: str = ROOT[1], client: str = "claude-ai") -> str:
+    """A /go path signed as the server under test signs it (its key is in data_dir)."""
+    key = (data_dir / KEY_NAME).read_bytes()
+    return f"/go/@{author}/{permlink}?c={client}&s={signature(key, author, permlink, client)}"
+
+
+def counts(data_dir: Any, made: list[ClickCounter]) -> dict[tuple[str, str], int]:
+    for counter in made:
+        counter.flush()
+    if not (data_dir / citations.DB_NAME).exists():
+        return {}
     store = ClickStore(str(data_dir))
     try:
         return {(client, kind): n for _, client, kind, n in store.rows(date(2000, 1, 1))}
@@ -58,9 +87,10 @@ def tool(client: Any, name: str, arguments: dict[str, Any], agent: str = "") -> 
 
 def test_links_are_direct_unless_the_resolver_is_on() -> None:
     off = Links("https://hive.blog")
-    on = Links("https://hive.blog", RESOLVER, "claude-ai")
+    on = Links("https://hive.blog", RESOLVER, "claude-ai", b"k" * 32)
     assert off.counted("alice", "a-post") == "https://hive.blog/@alice/a-post"
-    assert on.counted("alice", "a-post") == f"{RESOLVER}/go/@alice/a-post?c=claude-ai"
+    s = signature(b"k" * 32, "alice", "a-post", "claude-ai")
+    assert on.counted("alice", "a-post") == f"{RESOLVER}/go/@alice/a-post?c=claude-ai&s={s}" and len(s) == 12
     assert on.direct("alice", "a-post") == "https://hive.blog/@alice/a-post"
 
 
@@ -80,25 +110,41 @@ def test_client_tags_come_from_a_fixed_list(agent: str, tag: str) -> None:
     assert client_tag(agent) == tag
 
 
-def test_tool_results_carry_resolver_links_but_replies_stay_direct(tmp_path) -> None:
+def _is_signed_link(link: str, tag: str, key: bytes, author: str, permlink: str) -> bool:
+    return link == f"{RESOLVER}/go/@{author}/{permlink}?c={tag}&s={signature(key, author, permlink, tag)}"
+
+
+def test_every_tool_links_posts_through_the_resolver_but_replies_stay_direct(tmp_path) -> None:
     with make_client(FakeNode(), resolver_url=RESOLVER, data_dir=str(tmp_path)) as client:
         args = {"author": ROOT[0], "permlink": ROOT[1], "max_replies": 3}
         thread = tool(client, "get_discussion", args, "Claude-User")
+        reply = thread["replies"][0]
+        reply_url = f"https://hive.blog/@{ROOT[0]}/{ROOT[1]}#@{reply['author']}/{reply['permlink']}"
+        opened = tool(client, "resolve_url", {"url": reply_url, "max_replies": 1}, "Claude-User")
         posts = tool(client, "get_posts", {"ids": [f"{ROOT[0]}/{ROOT[1]}"]}, "Cursor/1.0")
         plain = tool(client, "get_posts", {"ids": [f"{ROOT[0]}/{ROOT[1]}"]})
-    expected = f"{RESOLVER}/go/@{ROOT[0]}/{ROOT[1]}?c=claude-ai"
-    assert thread["post"]["link"] == expected
-    assert thread["post"]["citation"] == f"— @{ROOT[0]} on Hive: {expected}"
-    assert thread["replies"], "the fixture thread has replies"
-    for reply in thread["replies"]:
-        assert reply["link"].startswith("https://hive.blog/@") and "/go/" not in reply["citation"]
+        lists = [
+            tool(client, "search_posts", {"query": "hive", "limit": 10}, "Claude-User")["posts"],
+            tool(client, "get_ranked_posts", {"sort": "trending", "limit": 20}, "Claude-User")["posts"],
+            tool(client, "similar_posts", {"author": ROOT[0], "permlink": ROOT[1]}, "Claude-User")["posts"],
+        ]
+    key = (tmp_path / KEY_NAME).read_bytes()
+    assert _is_signed_link(thread["post"]["link"], "claude-ai", key, *ROOT)
+    assert thread["post"]["citation"] == f"— @{ROOT[0]} on Hive: {thread['post']['link']}"
+    for r in thread["replies"]:
+        assert r["link"] == f"https://hive.blog/@{r['author']}/{r['permlink']}" and "/go/" not in r["citation"]
+    assert _is_signed_link(opened["thread_post"]["link"], "claude-ai", key, *ROOT)
     # get_posts builds its snippets on a worker thread: the tag must still reach them.
-    assert posts["posts"][0]["link"].endswith("?c=cursor")
-    assert plain["posts"][0]["link"].endswith("?c=other")
+    assert _is_signed_link(posts["posts"][0]["link"], "cursor", key, *ROOT)
+    assert _is_signed_link(plain["posts"][0]["link"], "other", key, *ROOT)
+    for found in lists:
+        assert found, "the fixtures return posts"
+        for post in found:
+            assert _is_signed_link(post["link"], "claude-ai", key, post["author"], post["permlink"])
 
 
 def test_resolve_url_opens_its_own_resolver_links(tmp_path) -> None:
-    link = f"{RESOLVER}/go/@{ROOT[0]}/{ROOT[1]}?c=claude-ai"
+    link = f"{RESOLVER}/go/@{ROOT[0]}/{ROOT[1]}?c=claude-ai&s=AAAAAAAAAAAA"
     with make_client(FakeNode(), resolver_url=RESOLVER, data_dir=str(tmp_path)) as client:
         out = tool(client, "resolve_url", {"url": link, "max_replies": 1})
     assert (out["post"]["author"], out["post"]["permlink"]) == ROOT
@@ -147,11 +193,14 @@ def test_the_resolver_url_must_be_plain_http(value: str, ok: bool) -> None:
 def test_go_redirects_to_the_configured_front_end_only(tmp_path) -> None:
     overrides = dict(resolver_url=RESOLVER, data_dir=str(tmp_path), frontend_url="https://front.example")
     with make_client(FakeNode(), **overrides) as client:
-        resp = client.get(f"{GO}?c=claude-ai&next=https://evil.example", follow_redirects=False)
+        resp = client.get(f"{signed(tmp_path)}&next=https://evil.example", follow_redirects=False)
         head = client.head(GO, follow_redirects=False)
+        slash = client.get(f"{GO}/", headers={"Host": "evil.example"}, follow_redirects=False)
     assert resp.status_code == 302 and head.status_code == 302
     assert resp.headers["location"] == f"https://front.example/@{ROOT[0]}/{ROOT[1]}"
     assert resp.headers["cache-control"] == "no-store"
+    # A trailing slash is served too, not redirected by Starlette to an address built from Host.
+    assert slash.status_code == 302 and slash.headers["location"] == resp.headers["location"]
 
 
 @pytest.mark.parametrize(
@@ -186,21 +235,55 @@ def test_destination_never_takes_a_host_from_its_input() -> None:
 # --- counting ----------------------------------------------------------------------------------
 
 
-def test_a_reader_counts_once_a_day_per_post(tmp_path) -> None:
+def test_a_reader_counts_once_a_day_per_post(tmp_path, counters) -> None:
     with make_client(FakeNode(), resolver_url=RESOLVER, data_dir=str(tmp_path)) as client:
         for _ in range(3):
-            assert client.get(f"{GO}?c=claude-ai", headers=READER_HEADERS, follow_redirects=False).status_code == 302
-        other_post = f"/go/@{ROOT[0]}/another-post?c=claude-ai"
-        client.get(other_post, headers=READER_HEADERS, follow_redirects=False)
-    assert counts(tmp_path) == {("claude-ai", READER): 2}
+            assert client.get(signed(tmp_path), headers=READER_HEADERS, follow_redirects=False).status_code == 302
+        client.get(signed(tmp_path, permlink="another-post"), headers=READER_HEADERS, follow_redirects=False)
+    assert counts(tmp_path, counters) == {("claude-ai", READER): 2}
 
 
-def test_readers_behind_the_proxy_count_apart(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "query",
+    [
+        "",  # no signature at all
+        "?c=claude-ai",
+        "?c=claude-ai&s=AAAAAAAAAAAA",  # well-formed, wrong
+        "?c=claude-ai&s=" + "A" * 40,
+        "FORGED_TAG",  # signed for claude-ai, sent as cursor
+        "OTHER_POST",  # another post's signature
+    ],
+)
+def test_only_links_the_server_signed_count(tmp_path, counters, query: str) -> None:
+    with make_client(FakeNode(), resolver_url=RESOLVER, data_dir=str(tmp_path)) as client:
+        good = signed(tmp_path)
+        if query == "FORGED_TAG":
+            path = good.replace("c=claude-ai", "c=cursor")
+        elif query == "OTHER_POST":
+            path = f"/go/@{ROOT[0]}/made-up-post?" + good.split("?", 1)[1]
+        else:
+            path = GO + query
+        assert client.get(path, headers=READER_HEADERS, follow_redirects=False).status_code == 302
+    assert counts(tmp_path, counters) == {}
+
+
+def test_the_key_survives_a_restart(tmp_path, counters) -> None:
+    with make_client(FakeNode(), resolver_url=RESOLVER, data_dir=str(tmp_path)) as client:
+        link = tool(client, "get_posts", {"ids": [f"{ROOT[0]}/{ROOT[1]}"]})["posts"][0]["link"]
+    with make_client(FakeNode(), resolver_url=RESOLVER, data_dir=str(tmp_path)) as client:
+        client.get(link.removeprefix(RESOLVER), headers=READER_HEADERS, follow_redirects=False)
+    assert counts(tmp_path, counters) == {("other", READER): 1}
+    assert (tmp_path / KEY_NAME).stat().st_size == 32
+
+
+def test_readers_behind_the_proxy_count_apart(tmp_path, counters) -> None:
     overrides = dict(resolver_url=RESOLVER, data_dir=str(tmp_path), trusted_proxies=("10.0.0.2",))
     with make_client(FakeNode(), peer="10.0.0.2", **overrides) as client:
-        for address in ("198.51.100.1", "198.51.100.2", "198.51.100.1"):
-            client.get(GO, headers={**READER_HEADERS, "X-Real-IP": address}, follow_redirects=False)
-    assert counts(tmp_path) == {("other", READER): 2}
+        for address in ("198.51.100.1", "198.51.100.2", "198.51.100.1", "2001:db8:1:2::1", "2001:db8:1:ff::9"):
+            client.get(signed(tmp_path, client="other"), headers={**READER_HEADERS, "X-Real-IP": address},
+                       follow_redirects=False)
+    # Two IPv4 readers, and one IPv6 reader: both addresses are in one /48.
+    assert counts(tmp_path, counters) == {("other", READER): 3}
 
 
 @pytest.mark.parametrize(
@@ -211,6 +294,7 @@ def test_readers_behind_the_proxy_count_apart(tmp_path) -> None:
         {"User-Agent": "curl/8.5.0"},
         {**READER_HEADERS, "User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0)"},
         {**READER_HEADERS, "User-Agent": "Mozilla/5.0 HeadlessChrome/140.0"},
+        {**READER_HEADERS, "User-Agent": "Opera/9.80 (Windows NT 6.1) Presto/2.12"},  # not Mozilla/
         {**READER_HEADERS, "Sec-Purpose": "prefetch;prerender"},
         {**READER_HEADERS, "Purpose": "prefetch"},
         {**READER_HEADERS, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"},
@@ -218,48 +302,75 @@ def test_readers_behind_the_proxy_count_apart(tmp_path) -> None:
         {**READER_HEADERS, "Sec-Fetch-Dest": "iframe"},
     ],
 )
-def test_programs_previews_and_prefetches_count_as_automated(tmp_path, headers: dict[str, str]) -> None:
+def test_programs_previews_and_prefetches_count_as_automated(tmp_path, counters, headers: dict[str, str]) -> None:
     with make_client(FakeNode(), resolver_url=RESOLVER, data_dir=str(tmp_path)) as client:
-        assert client.get(f"{GO}?c=claude-ai", headers=headers, follow_redirects=False).status_code == 302
-    assert counts(tmp_path) == {("claude-ai", AUTOMATED): 1}
+        assert client.get(signed(tmp_path), headers=headers, follow_redirects=False).status_code == 302
+    assert counts(tmp_path, counters) == {("claude-ai", AUTOMATED): 1}
 
 
-def test_head_unknown_tags_and_a_disabled_resolver(tmp_path) -> None:
+def test_a_preview_and_the_reader_both_count(tmp_path, counters) -> None:
     with make_client(FakeNode(), resolver_url=RESOLVER, data_dir=str(tmp_path)) as client:
-        client.head(GO, headers=READER_HEADERS, follow_redirects=False)
-        client.get(f"{GO}?c=%3Cscript%3E", headers=READER_HEADERS, follow_redirects=False)
-    assert counts(tmp_path) == {("other", READER): 1}
+        client.get(signed(tmp_path), headers={"User-Agent": "Slackbot 1.0"}, follow_redirects=False)
+        client.get(signed(tmp_path), headers=READER_HEADERS, follow_redirects=False)
+    assert counts(tmp_path, counters) == {("claude-ai", AUTOMATED): 1, ("claude-ai", READER): 1}
+
+
+def test_head_and_a_disabled_resolver(tmp_path, counters) -> None:
+    with make_client(FakeNode(), resolver_url=RESOLVER, data_dir=str(tmp_path)) as client:
+        client.head(signed(tmp_path), headers=READER_HEADERS, follow_redirects=False)
+    assert counts(tmp_path, counters) == {}
     off_dir = tmp_path / "off"
     off_dir.mkdir()
     with make_client(FakeNode(), data_dir=str(off_dir)) as client:
         resp = client.get(GO, headers=READER_HEADERS, follow_redirects=False)
     # Off: links already handed out still redirect, and nothing is counted or written.
-    assert resp.status_code == 302 and not (off_dir / citations.DB_NAME).exists()
+    assert resp.status_code == 302 and not any(off_dir.iterdir())
 
 
-def test_a_flood_from_one_reader_still_redirects_but_stops_counting(tmp_path) -> None:
+def test_one_reader_counts_at_most_the_daily_cap(tmp_path, counters, monkeypatch) -> None:
+    monkeypatch.setattr(citations, "READER_DAY_MAX", 3)
     with make_client(FakeNode(), resolver_url=RESOLVER, data_dir=str(tmp_path)) as client:
-        statuses = {
-            client.get(f"/go/@{ROOT[0]}/post-{i}", headers=READER_HEADERS, follow_redirects=False).status_code
-            for i in range(40)
-        }
+        paths = [signed(tmp_path, permlink=f"post-{i}") for i in range(6)]
+        statuses = {client.get(p, headers=READER_HEADERS, follow_redirects=False).status_code for p in paths}
     assert statuses == {302}
-    assert counts(tmp_path) == {("other", READER): 30}
+    assert counts(tmp_path, counters) == {("claude-ai", READER): 3}
 
 
 def test_the_day_memory_caps_and_resets(monkeypatch) -> None:
     monkeypatch.setattr(citations, "DEDUPE_MAX", 2)
     now = [datetime(2026, 12, 21, 23, 0, tzinfo=UTC)]
     counter = ClickCounter(ClickStore(""), clock=lambda: now[0])
-    assert [counter.admit("r", "a", f"p{i}", READER) is not None for i in range(3)] == [True, True, False]
+    assert [counter.admit(f"198.51.100.{i}", "a", "p", READER) is not None for i in range(3)] == [True, True, False]
     now[0] = datetime(2026, 12, 22, 0, 5, tzinfo=UTC)
-    assert counter.admit("r", "a", "p0", READER) == date(2026, 12, 22)
+    assert counter.admit("198.51.100.1", "a", "p", READER) == date(2026, 12, 22)
 
 
-async def test_a_failed_write_does_not_raise() -> None:
+def test_a_failed_write_is_logged_not_raised(caplog) -> None:
     store = ClickStore("")
     store.close()  # every write now fails
-    assert await ClickCounter(store).record("r", "a", "p", "other", READER) is False
+    counter = ClickCounter(store)
+    assert counter.record("198.51.100.1", "a", "p", "other", READER) is True
+    counter.flush()
+    assert "could not store a click" in caplog.text
+
+
+def test_an_unusable_directory_falls_back_to_memory(tmp_path, caplog) -> None:
+    afile = tmp_path / "not-a-dir"
+    afile.write_text("x")
+    store = open_store(str(afile))
+    assert store.path == ":memory:" and "counting in memory only" in caplog.text
+    assert len(load_key(str(afile))) == 32  # a process key, logged
+    assert "cannot keep the resolver key" in caplog.text
+
+
+def test_resolver_checks_signatures() -> None:
+    resolver = Resolver("https://hive.blog", RESOLVER, "")
+    link = resolver.links("cursor").counted("alice", "a-post")
+    sig = link.rsplit("s=", 1)[1]
+    assert resolver.signed("alice", "a-post", "cursor", sig)
+    assert not resolver.signed("alice", "a-post", "claude-ai", sig)
+    assert not resolver.signed("alice", "a-post", "unknown", sig)
+    assert not Resolver("https://hive.blog", "", "").signed("alice", "a-post", "cursor", sig)
 
 
 def test_counts_survive_a_restart_and_read_by_week(tmp_path, capsys, monkeypatch) -> None:
@@ -272,8 +383,10 @@ def test_counts_survive_a_restart_and_read_by_week(tmp_path, capsys, monkeypatch
     ]:
         store.add(day, client, kind)
     store.close()
-    reopened = ClickStore(str(tmp_path))
+    reopened = ClickStore(str(tmp_path), read_only=True)
     weeks = weekly(reopened.rows(date(2026, 12, 1)))
+    with pytest.raises(Exception, match="readonly"):
+        reopened.add(date(2026, 12, 29), "cursor", READER)
     reopened.close()
     assert [(w["week"], w[READER], w[AUTOMATED]) for w in weeks] == [("2026-W52", 2, 1), ("2026-W53", 1, 0)]
     assert weeks[0]["by_client"] == {"claude-ai": {READER: 2, AUTOMATED: 0}, "cursor": {READER: 0, AUTOMATED: 1}}
@@ -295,3 +408,16 @@ def test_classify_ignores_header_case() -> None:
     lower = {k.lower(): v for k, v in READER_HEADERS.items()}
     assert classify("GET", lower) == READER
     assert classify("HEAD", lower) is None
+
+
+def test_go_stays_out_of_the_access_log() -> None:
+    import logging
+
+    from haf_ai.__main__ import _NoResolverClicks
+
+    def record(path: str) -> logging.LogRecord:
+        return logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d',
+                                 ("10.0.0.2:1", "GET", path, "1.1", 302), None)
+
+    assert not _NoResolverClicks().filter(record("/go/@alice/a-post?c=x&s=y"))
+    assert _NoResolverClicks().filter(record("/mcp"))

@@ -46,8 +46,9 @@ services:
       HAF_AI_HAF_STATS_URL: ${HAF_AI_HAF_STATS_URL:-off}
       HAF_AI_FRONTEND_URL: ${HAF_AI_FRONTEND_URL:-https://hive.blog}
       # The citation resolver, off unless set: e.g. https://${PUBLIC_HOSTNAME}/haf-ai-api turns
-      # post links into <it>/go/@author/permlink, which counts the click (per day and client: no
-      # address, no post stored) and redirects to HAF_AI_FRONTEND_URL. Read the weekly totals
+      # post links into signed <it>/go/@author/permlink links, which count the click (per day
+      # and client: no address, no post stored) and redirect to HAF_AI_FRONTEND_URL. Needs an
+      # image with the resolver (older ones ignore it); the signing key lives on haf_ai_data. Read the weekly totals
       # with `docker compose exec haf-ai haf-ai-clicks`. Turned off again, the links handed out
       # keep redirecting.
       HAF_AI_RESOLVER_URL: ${HAF_AI_RESOLVER_URL:-}

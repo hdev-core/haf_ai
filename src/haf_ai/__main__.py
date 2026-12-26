@@ -10,6 +10,16 @@ from .server import build_server
 from .web import http_app
 
 
+class _NoResolverClicks(logging.Filter):
+    """Keeps /go requests out of uvicorn's access log: each names the post a reader opened, and
+    the resolver promises to store no post (citations.py)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        path = args[2] if isinstance(args, tuple) and len(args) > 2 else ""
+        return not (isinstance(path, str) and path.startswith("/go/"))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="haf-ai")
     parser.add_argument("--http", action="store_true", help="serve Streamable HTTP at /mcp instead of stdio")
@@ -23,6 +33,7 @@ def main() -> None:
     # One line per upstream request is noise at INFO; it stays visible with HAF_AI_LOG_LEVEL=debug.
     if logging.getLogger().level > logging.DEBUG:
         logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("uvicorn.access").addFilter(_NoResolverClicks())
     server = build_server(settings)
     if args.http:
         import uvicorn
