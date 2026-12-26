@@ -28,6 +28,7 @@ import math
 import os
 import socket
 import time
+from collections.abc import Callable
 from typing import Any
 
 from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
@@ -36,10 +37,11 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__
-from .citations import CLIENT_TAG, Resolver, classify, client_tag, destination
+from .citations import CLIENT_TAG, READER, Resolver, classify, client_tag, destination
 from .config import Settings
 from .controls import CLIENT, quorum_key
 from .openapi import build_spec, encode
+from .usage import USAGE_ATTR, Usage, outcome
 
 log = logging.getLogger("haf_ai.web")
 
@@ -249,6 +251,25 @@ _TOO_LARGE = json.dumps({"error": f"request body larger than {MAX_BODY_BYTES} by
 _SLOW_BODY = json.dumps({"error": f"request body not received within {BODY_TIMEOUT_S:g} s"}).encode()
 
 
+class _Reply:
+    """Passes a reply on unchanged, keeping its status and body to tell the call's outcome."""
+
+    def __init__(self, send: Send) -> None:
+        self._send, self.status, self.done = send, 0, False
+        self._chunks: list[bytes] = []
+
+    async def send(self, message: Message) -> None:
+        await self._send(message)
+        if message["type"] == "http.response.start":
+            self.status = message["status"]
+        elif message["type"] == "http.response.body":
+            self._chunks.append(message.get("body", b""))
+            self.done = not message.get("more_body")
+
+    def body(self) -> bytes:
+        return b"".join(self._chunks)
+
+
 class RateLimitMiddleware:
     def __init__(
         self,
@@ -258,8 +279,10 @@ class RateLimitMiddleware:
         global_limiter: RateLimiter | None = None,
         search_limiter: RateLimiter | None = None,
         security: TransportSecuritySettings | None = None,
+        usage: Usage | None = None,
     ) -> None:
         self.app = app
+        self.usage = usage
         # The MCP layer's own header checks (Host, Origin, Content-Type prefix), run here first
         # so that a request they refuse costs no tokens: a web page whose visitors' browsers post
         # to /mcp must not empty their buckets (or the global one) for the agents sharing them.
@@ -313,42 +336,63 @@ class RateLimitMiddleware:
                 return {"type": "http.request", "body": bytes(body), "more_body": False}
             return await receive()
 
-        wait, what, request_id, bucket = 0.0, "", None, None
+        wait, what, request_id, bucket, tool = 0.0, "", None, None, ""
         try:
-            wait, what, request_id, bucket = await self._check(scope, bytes(body))
+            wait, what, request_id, bucket, tool = await self._check(scope, bytes(body))
         except Exception:  # the limiter must never take the service down
             log.exception("rate limiter failed; serving unmetered")
 
+        agent = next((v.decode("latin-1") for n, v in scope.get("headers", []) if n == b"user-agent"), "")
+        # Usage metrics count tools/calls only (the bucket is set for those alone).
+        counted = self.usage is not None and bucket is not None and not self.usage.ignored(agent)
         if wait > 0:
             await _send_json(send, 200, _rate_limited_reply(request_id, wait, what))
+            if counted:
+                self._count(bucket, agent, tool, lambda: "rate_limited")
             return
+        reply = _Reply(send) if counted else None
         # The client tag the call's links carry (citations.py), from its User-Agent; set even when
         # the call is served unmetered.
-        agent = next((v.decode("latin-1") for n, v in scope.get("headers", []) if n == b"user-agent"), "")
         tag = CLIENT_TAG.set(client_tag(agent))
         token = CLIENT.set(bucket) if bucket is not None else None
         try:
-            await self.app(scope, replay, send)
+            await self.app(scope, replay, reply.send if reply is not None else send)
         finally:
             CLIENT_TAG.reset(tag)
             if token is not None:
                 CLIENT.reset(token)
+            if reply is not None:
+                done = reply
+                # No complete reply: the call was cancelled (the client hung up) or failed.
+                self._count(
+                    bucket, agent, tool, lambda: outcome(done.status, done.body()) if done.done else "cancelled"
+                )
 
-    async def _check(self, scope: Scope, body: bytes) -> tuple[float, str, Any, str | None]:
-        """(seconds to wait, what ran out, the request id, the client's bucket); the bucket is None
-        for anything but a tools/call."""
+    def _count(self, bucket: str | None, agent: str, tool: str, result: Callable[[], str]) -> None:
+        """Counts the call once the reply is out; nothing here can fail or delay the call."""
+        if self.usage is None:
+            return
+        try:
+            self.usage.call(bucket, client_tag(agent), tool, result())
+        except Exception:  # metrics must never fail a call
+            log.exception("usage counting failed")
+
+    async def _check(self, scope: Scope, body: bytes) -> tuple[float, str, Any, str | None, str]:
+        """(seconds to wait, what ran out, the request id, the client's bucket, the tool's name);
+        the bucket is None, and the name empty, for anything but a tools/call."""
         try:
             message = json.loads(body)
         except (ValueError, RecursionError):
-            return 0.0, "", None, None  # not ours to judge; the MCP layer answers it
+            return 0.0, "", None, None, ""  # not ours to judge; the MCP layer answers it
         if not isinstance(message, dict) or message.get("method") != "tools/call":
-            return 0.0, "", None, None
+            return 0.0, "", None, None, ""
         bucket = await client_bucket(scope, self.trusted)
         if bucket == NO_HEADER_BUCKET and not self._warned_no_header:
             log.warning("a trusted proxy sent no valid X-Real-IP; such requests share one rate-limit bucket")
             self._warned_no_header = True
         params = message.get("params")
         name = params.get("name") if isinstance(params, dict) else None
+        tool = name if isinstance(name, str) else ""
         # A list or object name would raise in the set test and be served unmetered.
         search = isinstance(name, str) and name in SEARCH_TOOLS
         heavy = self.recent.add(bucket) > LIGHT_CALLS_PER_MIN
@@ -364,15 +408,15 @@ class RateLimitMiddleware:
                     reserve = limiter.per_min * GLOBAL_RESERVE_SHARE
                 wait = limiter.take(key, reserve)
                 if wait:
-                    return wait, what, message.get("id"), bucket
-        return 0.0, "", message.get("id"), bucket
+                    return wait, what, message.get("id"), bucket, tool
+        return 0.0, "", message.get("id"), bucket, tool
 
 
 def git_hash() -> str:
     return os.environ.get("HAF_AI_GIT_HASH", "").strip() or "unspecified"
 
 
-def add_routes(mcp: Any, settings: Settings, resolver: Resolver) -> None:
+def add_routes(mcp: Any, settings: Settings, resolver: Resolver, usage: Usage | None = None) -> None:
     """/health (liveness only: an upstream being down does not make this container unable to
     serve, plan Appendix C), /version (the git hash, as the other HAF apps serve it), / (the
     OpenAPI document haf_api_node's Swagger UI and /status-api read, see openapi.py) and the
@@ -398,7 +442,10 @@ def add_routes(mcp: Any, settings: Settings, resolver: Resolver) -> None:
                     if bucket == NO_HEADER_BUCKET and not warned_no_header:
                         log.warning("a trusted proxy sent no valid X-Real-IP; all clicks count as one reader")
                         warned_no_header = True
-                    resolver.counter.record(bucket, author, permlink, client, kind)
+                    counted = resolver.counter.record(bucket, author, permlink, client, kind)
+                    agent = request.headers.get("user-agent", "")
+                    if counted and kind == READER and usage is not None and not usage.ignored(agent):
+                        usage.reader(bucket, client)
             except Exception:  # counting must never stop the redirect
                 log.exception("click counting failed")
         return Response(status_code=302, headers={"location": target, **NO_STORE})
@@ -472,4 +519,5 @@ def http_app(mcp: Any, settings: Settings, host: str) -> ASGIApp:
         RateLimiter(settings.global_rate_limit_per_min),
         RateLimiter(settings.search_rate_limit_per_min),
         security,
+        getattr(mcp, USAGE_ATTR, None),
     )

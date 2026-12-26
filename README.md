@@ -148,7 +148,9 @@ Unset and empty both mean the default. An upstream is switched off with `off`.
 | `HAF_AI_BREAKER_CLIENTS` | `3` distinct clients whose searches must fail or be slow before search pauses for everyone |
 | `HAF_AI_PUBLIC_URL` | empty (the node's public address, shown by `node_status`) |
 | `HAF_AI_RESOLVER_URL` | empty: the citation resolver is off and links go straight to the front end. Set to the address HAF AI is reached at (e.g. `https://<node>/haf-ai-api`) to turn it on (below) |
-| `HAF_AI_DATA_DIR` | empty (where the resolver keeps its signing key and click counts; empty or not writable: in memory, unreadable and lost on restart, with links signed under a key that changes on restart) |
+| `HAF_AI_DATA_DIR` | empty (where the resolver keeps its signing key and click counts, and the usage metrics their store and key; empty or not writable: in memory, unreadable and lost on restart, with keys that change on restart) |
+| `HAF_AI_METRICS` | `off`; `on` keeps the usage metrics (below) |
+| `HAF_AI_METRICS_IGNORE_UA` | `haf-ai-probe` (comma-separated User-Agent substrings, any case, of requests the metrics leave out: your own probes) |
 | `HAF_AI_LOG_LEVEL` | `INFO` |
 | `HAF_AI_GIT_HASH` | set by the image build; served by `/version` |
 
@@ -199,6 +201,39 @@ The resolver lengthens each post's link, which appears twice (`link` and `citati
 difference between the two addresses plus about 30 characters (`/go`, `?c=<client>`,
 `&s=<12 characters>`): about 55 on a node such as `https://<node>/haf-ai-api` linking to
 `https://hive.blog`.
+
+## Usage metrics
+
+Off unless `HAF_AI_METRICS=on`. Then HAF AI keeps, in `HAF_AI_DATA_DIR/usage.sqlite3`:
+
+- **Calls:** per UTC day, tool, outcome (`ok`, the tool's `error.code`, `protocol_error`,
+  `http_<status>`, `cancelled` when the client went away first, `error` for anything else) and
+  client tag (as for the resolver, from the User-Agent), a count, for 400 days. Only
+  `tools/call` requests count; names other than HAF AI's tools count as `unknown`. Calls to an
+  unknown tool, rate-limited ones and HTTP or protocol errors are reported apart as `refused`.
+- **Callers and readers:** a caller is the address a served tool call came from (an IPv4
+  address or an IPv6 /48), a reader one that followed a counted citation link as a person.
+  Refused calls mark no caller. Each is stored only as an HMAC under a key on the volume (`usage.key`), per client
+  tag, with the ISO weeks it was seen in, and deleted 13 weeks after it was last seen. With the
+  key the 2^32 IPv4 addresses can be tried against a row, so the rows are pseudonymous, not
+  anonymous.
+- **Nothing else:** no query, post, account name, address or user agent.
+
+claude.ai calls its connectors from a few Anthropic addresses for all its users, so it counts
+as one caller (reported with its call volume); the readers who follow its citation links stand
+in for its users. Requests from `HAF_AI_METRICS_IGNORE_UA` are left out, as calls and as readers.
+
+Each process keeps at most 200,000 new callers and readers a week and drops usage records
+when more than 10,000 writes are waiting; both are logged once.
+
+`haf-ai-usage [--weeks N]` (at most 13; in the node's stack `docker compose exec haf-ai
+haf-ai-usage`) prints, per ISO week: calls by client and by tool and outcome, and distinct and
+returning (seen in one of the 12 weeks before) callers and readers, overall and per client. There
+is no HTTP endpoint. The report reads every kept actor row once per week asked for, so it takes
+a few seconds with hundreds of thousands of rows.
+
+With metrics off, HAF AI still deletes rows past these ages from a `usage.sqlite3` left on the
+volume, at startup.
 
 ## Run
 

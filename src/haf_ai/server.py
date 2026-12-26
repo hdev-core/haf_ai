@@ -29,6 +29,7 @@ from .snippets import is_nsfw, is_usable, slim_post, snippet, strip_invisible
 from .threads import RESPONSE_BUDGET_CHARS, build_thread
 from .upstream import Upstreams
 from .urls import parse_post_url
+from .usage import USAGE_ATTR, Usage, prune_kept
 from .web import add_routes
 
 INSTRUCTIONS = """\
@@ -296,6 +297,9 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
         return params
 
     resolver = Resolver(settings.frontend_url, settings.resolver_url, settings.data_dir)
+    usage = Usage(settings.data_dir, settings.metrics_ignore_ua) if settings.metrics else None
+    if usage is None:
+        prune_kept(settings.data_dir)
     search_cache = TTLCache(settings.cache_ttl_s, settings.cache_max_entries)
     similar_cache = TTLCache(settings.cache_ttl_s, settings.cache_max_entries)
     breaker = CircuitBreaker(trip_clients=settings.breaker_clients)
@@ -398,7 +402,9 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             if not handed_off:
                 threads_in_flight.release()
 
-    add_routes(mcp, settings, resolver)
+    add_routes(mcp, settings, resolver, usage)
+    # For web.http_app's middleware, which counts the calls (MCPServer has no slot of its own).
+    setattr(mcp, USAGE_ATTR, usage)
 
     @mcp.tool(annotations=READ_ONLY)
     async def resolve_url(

@@ -2,8 +2,9 @@
 # citable access to Hive content through this node's own APIs: hivemind (bridge.*) and
 # HiveSense, plus haf_stats for its node_status tool. It holds no Hive keys, signs no
 # transactions and calls no LLM: one container, like drone, whose only state is the citation
-# resolver's link-signing key and daily click counts (a small SQLite file), on the haf_ai_data
-# volume.
+# resolver's link-signing key and daily click counts (a small SQLite file), plus, only with
+# HAF_AI_METRICS=on, usage counts (usage.sqlite3) and their pseudonym key (usage.key), on the
+# haf_ai_data volume.
 #
 # Public endpoint: https://${PUBLIC_HOSTNAME}/haf-ai-api/mcp (MCP Streamable HTTP, stateless,
 # JSON responses). Caddy -> Varnish (pass, never cached: MCP requests are POSTs that must not
@@ -54,6 +55,9 @@ services:
       # keep redirecting.
       HAF_AI_RESOLVER_URL: ${HAF_AI_RESOLVER_URL:-}
       HAF_AI_DATA_DIR: /data
+      # Usage metrics (README: usage metrics), off unless on: daily call counts and pseudonymous
+      # weekly callers and readers on haf_ai_data. Read with `docker compose exec haf-ai haf-ai-usage`.
+      HAF_AI_METRICS: ${HAF_AI_METRICS:-off}
       HAF_AI_OBSERVER: ${HAF_AI_OBSERVER:-}
       HAF_AI_TIMEOUT_S: ${HAF_AI_TIMEOUT_S:-15}
       HAF_AI_SEARCH_TIMEOUT_S: ${HAF_AI_SEARCH_TIMEOUT_S:-15}
