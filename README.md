@@ -207,11 +207,13 @@ difference between the two addresses plus about 30 characters (`/go`, `?c=<clien
 Off unless `HAF_AI_METRICS=on`. Then HAF AI keeps, in `HAF_AI_DATA_DIR/usage.sqlite3`:
 
 - **Calls:** per UTC day, tool, outcome (`ok`, the tool's `error.code`, `protocol_error`,
-  `http_<status>`) and client tag (as for the resolver, from the User-Agent), a count, for 400
-  days. Only `tools/call` requests count; names other than HAF AI's tools count as `unknown`.
-- **Callers and readers:** a caller is the address a tool call came from (an IPv4 address or an
-  IPv6 /64, as the rate limit sees it), a reader one that followed a counted citation link as a
-  person. Each is stored only as an HMAC under a key on the volume (`usage.key`), per client
+  `http_<status>`, `cancelled` when the client went away first, `error` for anything else) and
+  client tag (as for the resolver, from the User-Agent), a count, for 400 days. Only
+  `tools/call` requests count; names other than HAF AI's tools count as `unknown`. Calls to an
+  unknown tool, rate-limited ones and HTTP or protocol errors are reported apart as `refused`.
+- **Callers and readers:** a caller is the address a served tool call came from (an IPv4
+  address or an IPv6 /48), a reader one that followed a counted citation link as a person.
+  Refused calls mark no caller. Each is stored only as an HMAC under a key on the volume (`usage.key`), per client
   tag, with the ISO weeks it was seen in, and deleted 13 weeks after it was last seen. With the
   key the 2^32 IPv4 addresses can be tried against a row, so the rows are pseudonymous, not
   anonymous.
@@ -219,12 +221,19 @@ Off unless `HAF_AI_METRICS=on`. Then HAF AI keeps, in `HAF_AI_DATA_DIR/usage.sql
 
 claude.ai calls its connectors from a few Anthropic addresses for all its users, so it counts
 as one caller (reported with its call volume); the readers who follow its citation links stand
-in for its users. Requests from `HAF_AI_METRICS_IGNORE_UA` are left out.
+in for its users. Requests from `HAF_AI_METRICS_IGNORE_UA` are left out, as calls and as readers.
+
+Each process keeps at most 200,000 new callers and readers a week and drops usage records
+when more than 10,000 writes are waiting; both are logged once.
 
 `haf-ai-usage [--weeks N]` (at most 13; in the node's stack `docker compose exec haf-ai
 haf-ai-usage`) prints, per ISO week: calls by client and by tool and outcome, and distinct and
 returning (seen in one of the 12 weeks before) callers and readers, overall and per client. There
-is no HTTP endpoint.
+is no HTTP endpoint. The report reads every kept actor row once per week asked for, so it takes
+a few seconds with hundreds of thousands of rows.
+
+With metrics off, HAF AI still deletes rows past these ages from a `usage.sqlite3` left on the
+volume, at startup.
 
 ## Run
 

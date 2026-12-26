@@ -28,6 +28,7 @@ import math
 import os
 import socket
 import time
+from collections.abc import Callable
 from typing import Any
 
 from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
@@ -250,6 +251,25 @@ _TOO_LARGE = json.dumps({"error": f"request body larger than {MAX_BODY_BYTES} by
 _SLOW_BODY = json.dumps({"error": f"request body not received within {BODY_TIMEOUT_S:g} s"}).encode()
 
 
+class _Reply:
+    """Passes a reply on unchanged, keeping its status and body to tell the call's outcome."""
+
+    def __init__(self, send: Send) -> None:
+        self._send, self.status, self.done = send, 0, False
+        self._chunks: list[bytes] = []
+
+    async def send(self, message: Message) -> None:
+        await self._send(message)
+        if message["type"] == "http.response.start":
+            self.status = message["status"]
+        elif message["type"] == "http.response.body":
+            self._chunks.append(message.get("body", b""))
+            self.done = not message.get("more_body")
+
+    def body(self) -> bytes:
+        return b"".join(self._chunks)
+
+
 class RateLimitMiddleware:
     def __init__(
         self,
@@ -326,46 +346,36 @@ class RateLimitMiddleware:
         # Usage metrics count tools/calls only (the bucket is set for those alone).
         counted = self.usage is not None and bucket is not None and not self.usage.ignored(agent)
         if wait > 0:
-            if counted:
-                self._count(bucket, agent, tool, "rate_limited")
             await _send_json(send, 200, _rate_limited_reply(request_id, wait, what))
+            if counted:
+                self._count(bucket, agent, tool, lambda: "rate_limited")
             return
-        if counted:
-            send = self._counting_send(send, bucket, agent, tool)
+        reply = _Reply(send) if counted else None
         # The client tag the call's links carry (citations.py), from its User-Agent; set even when
         # the call is served unmetered.
         tag = CLIENT_TAG.set(client_tag(agent))
         token = CLIENT.set(bucket) if bucket is not None else None
         try:
-            await self.app(scope, replay, send)
+            await self.app(scope, replay, reply.send if reply is not None else send)
         finally:
             CLIENT_TAG.reset(tag)
             if token is not None:
                 CLIENT.reset(token)
+            if reply is not None:
+                done = reply
+                # No complete reply: the call was cancelled (the client hung up) or failed.
+                self._count(
+                    bucket, agent, tool, lambda: outcome(done.status, done.body()) if done.done else "cancelled"
+                )
 
-    def _count(self, bucket: str | None, agent: str, tool: str, result: str) -> None:
+    def _count(self, bucket: str | None, agent: str, tool: str, result: Callable[[], str]) -> None:
+        """Counts the call once the reply is out; nothing here can fail or delay the call."""
         if self.usage is None:
             return
         try:
-            self.usage.call(bucket, client_tag(agent), tool, result)
+            self.usage.call(bucket, client_tag(agent), tool, result())
         except Exception:  # metrics must never fail a call
             log.exception("usage counting failed")
-
-    def _counting_send(self, send: Send, bucket: str | None, agent: str, tool: str) -> Send:
-        """`send`, keeping the reply to count the call by its outcome once it is complete."""
-        status, chunks = 0, []
-
-        async def counting(message: Message) -> None:
-            nonlocal status
-            if message["type"] == "http.response.start":
-                status = message["status"]
-            elif message["type"] == "http.response.body":
-                chunks.append(message.get("body", b""))
-                if not message.get("more_body"):
-                    self._count(bucket, agent, tool, outcome(status, b"".join(chunks)))
-            await send(message)
-
-        return counting
 
     async def _check(self, scope: Scope, body: bytes) -> tuple[float, str, Any, str | None, str]:
         """(seconds to wait, what ran out, the request id, the client's bucket, the tool's name);
@@ -433,7 +443,8 @@ def add_routes(mcp: Any, settings: Settings, resolver: Resolver, usage: Usage | 
                         log.warning("a trusted proxy sent no valid X-Real-IP; all clicks count as one reader")
                         warned_no_header = True
                     counted = resolver.counter.record(bucket, author, permlink, client, kind)
-                    if counted and kind == READER and usage is not None:
+                    agent = request.headers.get("user-agent", "")
+                    if counted and kind == READER and usage is not None and not usage.ignored(agent):
                         usage.reader(bucket, client)
             except Exception:  # counting must never stop the redirect
                 log.exception("click counting failed")

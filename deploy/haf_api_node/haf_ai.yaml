@@ -2,8 +2,9 @@
 # citable access to Hive content through this node's own APIs: hivemind (bridge.*) and
 # HiveSense, plus haf_stats for its node_status tool. It holds no Hive keys, signs no
 # transactions and calls no LLM: one container, like drone, whose only state is the citation
-# resolver's link-signing key and daily click counts (a small SQLite file), on the haf_ai_data
-# volume.
+# resolver's link-signing key and daily click counts (a small SQLite file), plus, only with
+# HAF_AI_METRICS=on, usage counts (usage.sqlite3) and their pseudonym key (usage.key), on the
+# haf_ai_data volume.
 #
 # Public endpoint: https://${PUBLIC_HOSTNAME}/haf-ai-api/mcp (MCP Streamable HTTP, stateless,
 # JSON responses). Caddy -> Varnish (pass, never cached: MCP requests are POSTs that must not

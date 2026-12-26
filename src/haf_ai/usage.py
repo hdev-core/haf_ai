@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from .citations import load_key
+from .controls import quorum_key
 from .errors import ErrorCode
 
 log = logging.getLogger(__name__)
@@ -61,11 +62,26 @@ RETURN_WEEKS = 12  # returning = seen in one of the 12 weeks before
 # of addresses cannot grow the table without bound.
 WEEK_ACTORS_MAX = 200_000
 OUTCOMES = frozenset(str(code) for code in ErrorCode)
+# Outcomes of a call a tool actually ran: only these mark a caller active and count in `calls`.
+# Refusals (rate_limited from the middleware, unknown tools, protocol errors, http_<status>) are
+# counted apart as `refused`, so a flood of refused requests adds neither calls nor callers.
+SERVED = frozenset({"ok", "cancelled"} | (OUTCOMES - {"rate_limited"}))
+# Writes queued for the writer thread at most; past it a record is dropped (counted, warned once),
+# so a stalled volume cannot grow memory without bound.
+MAX_PENDING = 10_000
 # The tools a call is counted under (server.py's; a test keeps the two in step); any other name
 # counts as "unknown", so made-up names cannot add rows.
-TOOLS = frozenset({
-    "get_discussion", "get_posts", "get_ranked_posts", "node_status", "resolve_url", "search_posts", "similar_posts",
-})
+TOOLS = frozenset(
+    {
+        "get_discussion",
+        "get_posts",
+        "get_ranked_posts",
+        "node_status",
+        "resolve_url",
+        "search_posts",
+        "similar_posts",
+    }
+)
 _EPOCH_MONDAY = date(1970, 1, 5)
 
 
@@ -186,17 +202,22 @@ class Usage:
         self._week: int | None = None
         self._warned_full = False
         self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="haf-ai-usage")
+        self._slots = threading.BoundedSemaphore(MAX_PENDING)
+        self.dropped = 0
+        log.info("usage metrics on (store %s)", self.store.path)
 
     def ignored(self, agent: str) -> bool:
         agent = agent.lower()
         return any(a in agent for a in self.ignore_agents)
 
     def call(self, bucket: str | None, client: str, tool: str, result: str) -> None:
-        """One tools/call: counted, and its caller marked active this week. On the event loop.
-        `client` is a citations.CLIENT_TAGS tag (citations.client_tag)."""
+        """One tools/call: counted, and, when a tool ran it (SERVED), its caller marked active this
+        week. On the event loop. `client` is a citations.CLIENT_TAGS tag (citations.client_tag)."""
         tool = tool if tool in TOOLS else "unknown"
         day = self._today()
-        self._writer.submit(self._write, self.store.add_call, day, tool, result, client)
+        self._submit(self.store.add_call, day, tool, result, client)
+        if tool == "unknown" or result not in SERVED:
+            return
         if client == CLAUDE_AI:
             self._actor(CLAUDE_AI.encode(), CALLER, client, day)
         elif bucket is not None:
@@ -206,18 +227,27 @@ class Usage:
         """A counted reader click on a link handed out to `client` (a tag its signature covers)."""
         self._actor(self._pseudonym(bucket), READER, client, self._today())
 
+    def _submit(self, write: Callable[..., None], *args: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.dropped += 1
+            if self.dropped == 1:
+                log.warning("usage writes are %d behind; dropping records until the store catches up", MAX_PENDING)
+            return
+        self._writer.submit(self._write, write, *args)
+
     def flush(self) -> None:
         """Wait for the queued writes (tests, shutdown)."""
         self._writer.submit(lambda: None).result()
 
     def _pseudonym(self, bucket: str) -> bytes:
-        return hmac.new(self.key, bucket.encode(), hashlib.sha256).digest()[:16]
+        # IPv6 per /48 (as the breaker and the click caps count): one network's many /64s are one.
+        return hmac.new(self.key, quorum_key(bucket).encode(), hashlib.sha256).digest()[:16]
 
     def _today(self) -> date:
         day = self._clock().date()
         if day != self._day:
             self._day = day
-            self._writer.submit(self._write, self.store.prune, day)
+            self._submit(self.store.prune, day)
         return day
 
     def _actor(self, actor: bytes, role: str, client: str, day: date) -> None:
@@ -229,18 +259,35 @@ class Usage:
             return
         if len(self._week_seen) >= WEEK_ACTORS_MAX:
             if not self._warned_full:
-                log.warning("%d distinct callers and readers this week; new ones are not recorded", WEEK_ACTORS_MAX)
+                log.warning(
+                    "%d distinct callers and readers this week in this process; new ones are not recorded",
+                    WEEK_ACTORS_MAX,
+                )
                 self._warned_full = True
             return
         self._week_seen.add(entry)
-        self._writer.submit(self._write, self.store.seen, actor, role, client, week)
+        self._submit(self.store.seen, actor, role, client, week)
 
-    @staticmethod
-    def _write(write: Callable[..., None], *args: Any) -> None:
+    def _write(self, write: Callable[..., None], *args: Any) -> None:
         try:
             write(*args)
         except sqlite3.Error:
             log.exception("could not store a usage record")
+        finally:
+            self._slots.release()
+
+
+def prune_kept(data_dir: str, today: date | None = None) -> None:
+    """With metrics off, still drop rows past their retention from a store left on the volume
+    (at startup), so turning metrics off never keeps pseudonymous rows longer than promised."""
+    if not data_dir or not (Path(data_dir) / DB_NAME).exists():
+        return
+    try:
+        store = UsageStore(data_dir)
+        store.prune(today or datetime.now(UTC).date())
+        store.close()
+    except (sqlite3.Error, OSError):
+        log.exception("could not prune the usage store in %s", data_dir)
 
 
 def _active(last_week: int, mask: int, week: int) -> bool:
@@ -265,32 +312,40 @@ def report(store: UsageStore, weeks: int, today: date) -> list[dict[str, Any]]:
             "from": monday.isoformat(),
             "to": (monday + timedelta(days=6)).isoformat(),
             "calls": 0,
+            "refused": 0,
             "calls_by_client": {},
             "calls_by_tool": {},
             "callers": {"distinct": 0, "returning": 0, "by_client": {}},
             "readers": {"distinct": 0, "returning": 0, "by_client": {}},
         }
     for day_text, tool, result, client, count in store.calls(week_monday(first)):
-        entry = out[week_index(date.fromisoformat(day_text))]
-        entry["calls"] += count
-        entry["calls_by_client"][client] = entry["calls_by_client"].get(client, 0) + count
+        entry = out.get(week_index(date.fromisoformat(day_text)))
+        if entry is None:
+            continue  # dated after today (the clock was set back)
+        served = tool != "unknown" and result in SERVED
+        entry["calls" if served else "refused"] += count
+        if served:
+            entry["calls_by_client"][client] = entry["calls_by_client"].get(client, 0) + count
         by_outcome = entry["calls_by_tool"].setdefault(tool, {})
         by_outcome[result] = by_outcome.get(result, 0) + count
-    # Distinct per role across clients (one address using two clients is one caller), and per client.
-    actors = store.actors()
-    for w, entry in out.items():
-        seen: dict[str, dict[bytes, bool]] = {CALLER: {}, READER: {}}
-        for actor, role, client, last_week, mask in actors:
-            if role not in seen or not _active(last_week, mask, w):
+    # An actor's rows, one per client: distinct and returning overall look at all of them (one
+    # address using two clients is one caller, returning if seen under either before).
+    rows: dict[tuple[str, bytes], list[tuple[str, int, int]]] = {}
+    for actor, role, client, last_week, mask in store.actors():
+        if role in (CALLER, READER):
+            rows.setdefault((role, actor), []).append((client, last_week, mask))
+    for (role, _actor), history in rows.items():
+        for w, entry in out.items():
+            active = [(c, lw, m) for c, lw, m in history if _active(lw, m, w)]
+            if not active:
                 continue
-            returning = _returning(last_week, mask, w)
-            seen[role][actor] = seen[role].get(actor, False) or returning
-            counts = entry[role + "s"]["by_client"].setdefault(client, {"distinct": 0, "returning": 0})
-            counts["distinct"] += 1
-            counts["returning"] += returning
-        for role, active in seen.items():
-            entry[role + "s"]["distinct"] = len(active)
-            entry[role + "s"]["returning"] = sum(active.values())
+            totals = entry[role + "s"]
+            totals["distinct"] += 1
+            totals["returning"] += any(_returning(lw, m, w) for _c, lw, m in history)
+            for client, lw, m in active:
+                counts = totals["by_client"].setdefault(client, {"distinct": 0, "returning": 0})
+                counts["distinct"] += 1
+                counts["returning"] += _returning(lw, m, w)
     return [out[w] for w in sorted(out)]
 
 
@@ -301,8 +356,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--weeks", type=int, default=ACTOR_WEEKS, help=f"weeks to show (at most {ACTOR_WEEKS})")
     args = parser.parse_args(argv)
     data_dir = os.environ.get("HAF_AI_DATA_DIR", "").strip()
-    if not data_dir or not (Path(data_dir) / DB_NAME).exists():
-        raise SystemExit("no usage store: HAF_AI_DATA_DIR is unset or usage metrics were never on")
+    if not data_dir:
+        raise SystemExit("no usage store: HAF_AI_DATA_DIR is unset (usage is then kept in memory only)")
+    if not (Path(data_dir) / DB_NAME).exists():
+        raise SystemExit(
+            f"no usage store in {data_dir}: usage metrics were never on, or the directory is not writable"
+            " (then usage is kept in memory only: see the server's log)"
+        )
     store = UsageStore(data_dir, read_only=True)
     print(json.dumps(report(store, args.weeks, datetime.now(UTC).date()), indent=2))
     store.close()

@@ -118,13 +118,14 @@ jobs:
             -H 'Sec-Fetch-Mode: navigate' -H 'Sec-Fetch-Dest: document' "$link"
           sleep 1
           docker exec smoke-go haf-ai-clicks | python3 -c "import json, sys; w = json.load(sys.stdin)[-1]; assert w['reader'] == 1 and w['by_client']['claude-code']['reader'] == 1, w"
-          # Usage metrics on the same volume: a tools/call (a name HAF AI does not have, so no
-          # upstream is needed) shows up in haf-ai-usage as one call and one caller.
+          # Usage metrics on the same volume: the signed click above is one reader, and a
+          # tools/call for a name HAF AI does not have (so no upstream is needed) counts as
+          # refused and marks no caller.
           curl -fsS -o /dev/null -X POST http://127.0.0.1:18001/mcp -H 'Content-Type: application/json' \
             -H 'Accept: application/json, text/event-stream' \
             -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}'
           sleep 1
-          docker exec smoke-go haf-ai-usage --weeks 1 | python3 -c "import json, sys; w = json.load(sys.stdin)[-1]; assert w['calls'] == 1 and w['callers']['distinct'] == 1 and 'unknown' in w['calls_by_tool'], w"
+          docker exec smoke-go haf-ai-usage --weeks 1 | python3 -c "import json, sys; w = json.load(sys.stdin)[-1]; assert w['refused'] == 1 and w['calls'] == 0 and w['callers']['distinct'] == 0 and w['readers']['distinct'] == 1 and 'unknown' in w['calls_by_tool'], w"
           test "$(docker exec smoke-go stat -c '%a %u' /data/usage.key)" = "600 10001"
           docker rm -f smoke-go && docker volume rm smoke_data
           # The /status-api agent check, in the Alpine release the healthchecks image uses (busybox
