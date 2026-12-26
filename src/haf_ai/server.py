@@ -20,11 +20,12 @@ from mcp.types import CallToolResult, ToolAnnotations
 from pydantic import Field
 
 from . import __version__, ranking
+from .citations import CLIENT_TAG, Links
 from .config import Settings
 from .controls import CircuitBreaker, InFlightBudget, SearchRunner, TTLCache
 from .errors import ErrorCode, HafAiError, ok_result
 from .ids import ACCOUNT_RE, COMMUNITY_RE, PERMLINK_RE, TAG_RE
-from .snippets import is_nsfw, is_usable, post_link, slim_post, snippet, strip_invisible
+from .snippets import is_nsfw, is_usable, slim_post, snippet, strip_invisible
 from .threads import RESPONSE_BUDGET_CHARS, build_thread
 from .upstream import Upstreams
 from .urls import parse_post_url
@@ -173,7 +174,7 @@ def _cacheable(posts: Any) -> list[dict[str, Any]]:
 
 def _snippets(
     posts: list[dict[str, Any]],
-    frontend_url: str,
+    links: Links | str,
     *,
     limit: int,
     nsfw: bool,
@@ -191,7 +192,7 @@ def _snippets(
             dropped += 1
             continue
         if len(out) < limit:
-            out.append(snippet(post, frontend_url))
+            out.append(snippet(post, links))
     return out, dropped
 
 
@@ -284,6 +285,11 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             if owned:
                 await up.aclose()
 
+    def links() -> Links:
+        """This call's links: read in the tool's own task, where the HTTP layer set the client
+        tag (worker threads do not see it)."""
+        return Links(settings.frontend_url, settings.resolver_url, CLIENT_TAG.get())
+
     def with_observer(params: dict[str, Any]) -> dict[str, Any]:
         if settings.observer:
             params["observer"] = settings.observer
@@ -365,7 +371,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
                 reply_key = _key(reply)
                 if reply_key in result and _is(result[reply_key], reply):
                     extra["thread_post"] = {"author": author, "permlink": permlink,
-                                            "link": post_link(settings.frontend_url, author, permlink)}
+                                            "link": links().counted(author, permlink)}
                     key = reply_key
                 else:
                     extra["reply_not_in_thread"] = f"@{reply_key}"
@@ -378,7 +384,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
                     build_thread,
                     result,
                     key,
-                    settings.frontend_url,
+                    links(),
                     max_replies=max_replies,
                     reply_chars=reply_chars,
                     exclude_low_quality=exclude_low_quality,
@@ -391,13 +397,14 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             if not handed_off:
                 threads_in_flight.release()
 
-    add_routes(mcp)
+    add_routes(mcp, settings)
 
     @mcp.tool(annotations=READ_ONLY)
     async def resolve_url(
         url: str, max_replies: int = 100, reply_chars: int = 500, exclude_low_quality: bool = False
     ) -> CallToolResult:
-        """Open a Hive post from a front-end link (hive.blog, peakd.com, ecency.com, inleo.io).
+        """Open a Hive post from a front-end link (hive.blog, peakd.com, ecency.com, inleo.io) or
+        a citation link this server returned.
 
         Returns the post and its thread of replies, each with a link to cite. Use this when the
         user pastes a Hive link. max_replies 0-200 (default 100); reply_chars 50-2000 (default
@@ -416,7 +423,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
         its real `parent` and `level` and `parent_omitted: true`.
         """
         try:
-            path, named = parse_post_url(url)
+            path, named = parse_post_url(url, settings.resolver_url)
             author, permlink = _check_post_id(*path)
             reply = _check_post_id(*named) if named else None
             out = await discussion(author, permlink, max_replies, reply_chars, exclude_low_quality, reply)
@@ -515,6 +522,8 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             except* HafAiError as group:
                 raise group.exceptions[0] from None
 
+            call_links = links()  # here: the worker thread does not see the client tag
+
             def clean() -> list[dict[str, Any]]:
                 posts = []
                 for pid in parsed:
@@ -523,7 +532,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
                         # HiveSense cut the body at chars + 200: markup removal can leave the
                         # text shorter than `chars` although the post goes on.
                         cut = source == "hivesense" and len(found[pid]["body"]) >= chars + 200
-                        item = snippet(found[pid], settings.frontend_url, text_chars=chars, body_cut=cut)
+                        item = snippet(found[pid], call_links, text_chars=chars, body_cut=cut)
                         item["source"] = source
                         posts.append(item)
                 return posts
@@ -577,7 +586,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             )
             if not isinstance(posts, list):
                 raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "hivemind returned an unexpected shape")
-            items, dropped = _snippets(posts, settings.frontend_url, limit=limit, nsfw=nsfw)
+            items, dropped = _snippets(posts, links(), limit=limit, nsfw=nsfw)
             return ok_result(_fit_budget({
                 "sort": sort,
                 "community": community,
@@ -626,7 +635,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
                 others = ranking.newest_first(others)
             else:
                 others = ranking.rerank([(p, ranking.relevance(i)) for i, p in enumerate(others)], _now())
-            items, dropped = _snippets(others, settings.frontend_url, limit=limit, nsfw=nsfw)
+            items, dropped = _snippets(others, links(), limit=limit, nsfw=nsfw)
             result = {
                 "similar_to": _key((author, permlink)),
                 "sort": sort,
@@ -785,7 +794,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
                     return False
                 return min_payout is None or _payout(post) >= min_payout
 
-            items, dropped = _snippets(posts, settings.frontend_url, limit=limit, nsfw=nsfw, keep=keep)
+            items, dropped = _snippets(posts, links(), limit=limit, nsfw=nsfw, keep=keep)
             result: dict[str, Any] = {
                 "query": text,
                 "sort": sort,

@@ -1,5 +1,5 @@
-"""HTTP mode: the MCP endpoint at /mcp, /health, /version, the OpenAPI document at /, and the
-per-client rate limit.
+"""HTTP mode: the MCP endpoint at /mcp, /health, /version, the OpenAPI document at /, the
+citation resolver at /go/@author/permlink (citations.py), and the per-client rate limit.
 
 The limit is per client IP for everyone, as on the rest of the node (plan Appendix B, "Safety
 and identity"). The client IP is the X-Real-IP header the node's Caddy sets, trusted only from
@@ -32,10 +32,11 @@ from typing import Any
 
 from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__
+from .citations import CLIENT_TAG, ClickCounter, classify, client_tag, destination, open_store
 from .config import Settings
 from .controls import CLIENT, quorum_key
 from .openapi import build_spec, encode
@@ -64,6 +65,10 @@ LIGHT_CALLS_PER_MIN = 15.0
 RECENT_CALLS_WINDOW_S = 60.0
 # The bucket shared by trusted-proxy requests without a valid X-Real-IP.
 NO_HEADER_BUCKET = "trusted-proxy-without-x-real-ip"
+# Resolver hits per minute one reader may have counted; past it the link still redirects.
+CLICKS_PER_MIN = 30
+# The resolver's answers are never cached: a cached redirect is a click nobody counts.
+NO_STORE = {"cache-control": "no-store", "x-robots-tag": "noindex"}
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -322,10 +327,13 @@ class RateLimitMiddleware:
         if bucket is None:
             await self.app(scope, replay, send)
             return
-        token = CLIENT.set(bucket)
+        # The client tag the call's links carry (citations.py), from its User-Agent.
+        agent = next((v.decode("latin-1") for n, v in scope.get("headers", []) if n == b"user-agent"), "")
+        token, tag = CLIENT.set(bucket), CLIENT_TAG.set(client_tag(agent))
         try:
             await self.app(scope, replay, send)
         finally:
+            CLIENT_TAG.reset(tag)
             CLIENT.reset(token)
 
     async def _check(self, scope: Scope, body: bytes) -> tuple[float, str, Any, str | None]:
@@ -366,11 +374,34 @@ def git_hash() -> str:
     return os.environ.get("HAF_AI_GIT_HASH", "").strip() or "unspecified"
 
 
-def add_routes(mcp: Any) -> None:
+def add_routes(mcp: Any, settings: Settings) -> None:
     """/health (liveness only: an upstream being down does not make this container unable to
-    serve, plan Appendix C), /version (the git hash, as the other HAF apps serve it) and / (the
-    OpenAPI document haf_api_node's Swagger UI and /status-api read, see openapi.py)."""
+    serve, plan Appendix C), /version (the git hash, as the other HAF apps serve it), / (the
+    OpenAPI document haf_api_node's Swagger UI and /status-api read, see openapi.py) and the
+    citation resolver /go/@author/permlink (citations.py)."""
     spec: list[bytes] = []
+    # Clicks are counted only while the resolver is on; off, links already handed out still
+    # redirect.
+    counter = ClickCounter(open_store(settings.data_dir)) if settings.resolver_url else None
+    click_limiter = RateLimiter(CLICKS_PER_MIN)
+    trusted = TrustedProxies(settings.trusted_proxies)
+
+    @mcp.custom_route("/go/@{author}/{permlink}", methods=["GET"], include_in_schema=False)
+    async def go(request: Request) -> Response:
+        author, permlink = request.path_params["author"], request.path_params["permlink"]
+        target = destination(settings.frontend_url, author, permlink)
+        if target is None:
+            return PlainTextResponse("not a Hive post link", status_code=404, headers=NO_STORE)
+        if counter is not None:
+            try:
+                kind = classify(request.method, request.headers)
+                if kind is not None:
+                    reader = await client_bucket(request.scope, trusted)
+                    if not click_limiter.take(reader):
+                        await counter.record(reader, author, permlink, request.query_params.get("c", ""), kind)
+            except Exception:  # counting must never stop the redirect
+                log.exception("click counting failed")
+        return Response(status_code=302, headers={"location": target, **NO_STORE})
 
     @mcp.custom_route("/health", methods=["GET"], include_in_schema=False)
     async def health(_request: Request) -> Response:
