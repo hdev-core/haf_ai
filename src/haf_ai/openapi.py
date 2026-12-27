@@ -25,6 +25,7 @@ EXAMPLE_PROTOCOL = "2025-06-18"
 # placeholder of its type.
 _EXAMPLE_VALUES: dict[str, Any] = {
     "url": "https://hive.blog/hive5/@hiveio/hive-5-celebrating-our-5th-anniversary-as-hive",
+    "account": "hiveio",
     "author": "hiveio",
     "permlink": "hive-5-celebrating-our-5th-anniversary-as-hive",
     "ids": ["hiveio/hive-5-celebrating-our-5th-anniversary-as-hive"],

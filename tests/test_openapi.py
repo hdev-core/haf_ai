@@ -30,6 +30,8 @@ TOOLS = {
     "get_posts",
     "get_ranked_posts",
     "get_account_posts",
+    "get_account",
+    "communities",
     "similar_posts",
     "search_posts",
     "node_status",
@@ -73,6 +75,12 @@ def test_every_example_is_a_valid_call_of_its_tool() -> None:
         assert message["method"] == "tools/call"
         assert message["params"]["name"] == name
         jsonschema.validate(message["params"]["arguments"], schemas[f"{name}_arguments"])
+
+
+def test_the_account_example_names_a_real_account() -> None:
+    with make_client(FakeNode()) as test_client:
+        example = examples(test_client.get("/").json())["get_account"]["value"]
+    assert example["params"]["arguments"] == {"account": "hiveio"}
 
 
 def test_the_tools_list_example_is_answered_as_sent() -> None:

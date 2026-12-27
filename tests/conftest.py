@@ -80,6 +80,14 @@ class FakeNode:
         self.ranked_v2 = load("get_ranked_posts_v2.json")
         self.account_posts = load("get_account_posts.json")
         self.account_missing = load("get_account_posts_missing.json")
+        self.account_comments = load("get_account_comments.json")
+        self.account_replies = load("get_account_replies.json")
+        self.profile = load("get_profile.json")
+        self.profile_missing = load("get_profile_missing.json")
+        self.community = load("get_community.json")
+        self.community_missing = load("get_community_missing.json")  # hive-999999: no valid name
+        self.community_unregistered = load("get_community_unregistered.json")  # hive-300001
+        self.communities = load("list_communities.json")
         self.similar = load("hivesense_similar.json")
         self.search = load("hivesense_search.json")
         self.head_state = load("hivemind_db_head_state.json")
@@ -148,7 +156,19 @@ class FakeNode:
         if method == "bridge.get_account_posts":
             self.account_params = params
             known = params["account"] == "blocktrades"
-            return httpx.Response(200, json=self.account_posts if known else self.account_missing)
+            rows = {"comments": self.account_comments, "replies": self.account_replies}
+            answer = rows.get(params["sort"], self.account_posts)
+            return httpx.Response(200, json=answer if known else self.account_missing)
+        if method == "bridge.get_profile":
+            self.profile_params = params
+            known = params["account"] == "blocktrades"
+            return httpx.Response(200, json=self.profile if known else self.profile_missing)
+        if method == "bridge.get_community":
+            answers = {"hive-139531": self.community, "hive-999999": self.community_missing}
+            return httpx.Response(200, json=answers.get(params["name"], self.community_unregistered))
+        if method == "bridge.list_communities":
+            self.communities_params = params
+            return httpx.Response(200, json=self.communities)
         key = (params["author"], params["permlink"])
         if method == "bridge.get_discussion":
             if key == ROOT:

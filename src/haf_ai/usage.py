@@ -73,6 +73,8 @@ MAX_PENDING = 10_000
 # counts as "unknown", so made-up names cannot add rows.
 TOOLS = frozenset(
     {
+        "communities",
+        "get_account",
         "get_account_posts",
         "get_discussion",
         "get_posts",

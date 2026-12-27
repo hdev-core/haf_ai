@@ -1,0 +1,210 @@
+{
+ "jsonrpc": "2.0",
+ "result": [
+  {
+   "url": "/hive-139531/@vikisecrets/proposing-a-front-end-agnostic-way-to-store-bitcoin-lightning-crypto-and-social--mwgauujm#@blocktrades/re-vikisecrets-1795669790241",
+   "body": "Adding a data point for the `social` part: denser (the Hive frontend we're building, running at [/](/)) already writes `profile.social` in `posting_json_metadata`, so there is an existing format to reconcile with.\n\nOur keys and values:\n\n```\n\"social\": {\n  \"x\": \"handle\",          // x.com/handle\n  \"ig\": \"handle\",         // Instagram\n  \"yt\": \"handle\",         // youtube.com/@handle\n  \"tg\": \"handle\",         // Telegram, t.me/handle\n  \"bsky\": \"name.bsky.social\",\n  \"dc\": \"username\",       // Discord\n  \"nostr\": \"npub1...\"\n}\n```\n\n- Values are bare handles, without `@` or a URL, so each app builds it",
+   "depth": 1,
+   "stats": {
+    "gray": false,
+    "hide": false,
+    "flag_weight": 0.0,
+    "total_votes": 2
+   },
+   "title": "RE: Proposing a front-end agnostic way to store Bitcoin Lightning, crypto and social media addresses in a Hive profile",
+   "author": "blocktrades",
+   "payout": 0.049,
+   "created": "2026-11-26T05:09:54",
+   "reblogs": 0,
+   "replies": [],
+   "updated": "2026-11-26T05:09:54",
+   "category": "hive-139531",
+   "children": 2,
+   "permlink": "re-vikisecrets-1795669790241",
+   "community": "hive-139531",
+   "payout_at": "2026-12-03T05:09:54",
+   "blacklists": [],
+   "is_paidout": true,
+   "author_role": "mod",
+   "net_rshares": 980860724707,
+   "percent_hbd": 10000,
+   "active_votes": [
+    {
+     "voter": "vikisecrets",
+     "rshares": 598121073100
+    },
+    {
+     "voter": "rubencress",
+     "rshares": 382739651607
+    }
+   ],
+   "author_title": "",
+   "beneficiaries": [],
+   "json_metadata": {
+    "app": "denser/0.1",
+    "links": [
+     "/"
+    ],
+    "users": [
+     "rubencress"
+    ],
+    "format": "markdown"
+   },
+   "parent_author": "vikisecrets",
+   "community_title": "HiveDevs",
+   "parent_permlink": "proposing-a-front-end-agnostic-way-to-store-bitcoin-lightning-crypto-and-social--mwgauujm",
+   "author_reputation": 79.82,
+   "author_payout_value": "0.025 HBD",
+   "max_accepted_payout": "1000000.000 HBD",
+   "curator_payout_value": "0.024 HBD",
+   "pending_payout_value": "0.000 HBD"
+  },
+  {
+   "url": "/hive-124452/@thekittygirl/recovery-account-and-proper-backup-of-keys#@blocktrades/re-livinguktaiwan-1792728663111",
+   "body": "The recovery mechanism isn't intended to recover \"lost\" keys. If you still have your owner key and lose the other ones, you can use your owner key to set new values of the other key (that's what the owner key is for), so there's no need for a recovery mechanism for that.\n\nThe recovery mechanism is about \"account recovery\". Its useful in cases where someone else obtains your owner key and takes over your account with it, replacing your original owner key with their own.\n\nIn this case, you can show that you still have the \"original\" owner key and if you can somehow prove to the recovery agent th",
+   "depth": 4,
+   "stats": {
+    "gray": false,
+    "hide": false,
+    "flag_weight": 0.0,
+    "total_votes": 2
+   },
+   "title": "RE: Recovery Account & proper backup of Keys",
+   "author": "blocktrades",
+   "payout": 0.0,
+   "created": "2026-10-23T04:11:03",
+   "reblogs": 0,
+   "replies": [],
+   "updated": "2026-10-23T04:11:03",
+   "category": "hive-124452",
+   "children": 2,
+   "permlink": "re-livinguktaiwan-1792728663111",
+   "community": "hive-124452",
+   "payout_at": "2026-10-30T04:11:03",
+   "blacklists": [],
+   "is_paidout": true,
+   "author_role": "guest",
+   "net_rshares": 132249487908,
+   "percent_hbd": 10000,
+   "active_votes": [
+    {
+     "voter": "imfarhad",
+     "rshares": 44560466606
+    },
+    {
+     "voter": "sunshine698",
+     "rshares": 87689021302
+    }
+   ],
+   "author_title": "",
+   "beneficiaries": [],
+   "json_metadata": {
+    "app": "denser/0.1",
+    "format": "markdown"
+   },
+   "parent_author": "livinguktaiwan",
+   "community_title": "Ladies of Hive",
+   "parent_permlink": "re-thekittygirl-tnbjqf",
+   "author_reputation": 79.82,
+   "author_payout_value": "0.000 HBD",
+   "max_accepted_payout": "1000000.000 HBD",
+   "curator_payout_value": "0.000 HBD",
+   "pending_payout_value": "0.000 HBD"
+  },
+  {
+   "url": "/hive-105017/@deanliu/can-hive-foster-a-global-standby-team-that-costs-nothing-to-keep#@blocktrades/re-deanliu-1791317310452",
+   "body": "I like this idea and it fits in well with a strongly related idea I have for my peerverity project (which I hope to bring to Hive community soon), which includes the idea of crowdsourcing information checking.",
+   "depth": 1,
+   "stats": {
+    "gray": false,
+    "hide": false,
+    "flag_weight": 0.0,
+    "total_votes": 1
+   },
+   "title": "RE: Can Hive Foster A Global Standby Team That Costs Nothing to Keep? 這個社區可否長出一支免維持費的全球小任務待命團隊呢？",
+   "author": "blocktrades",
+   "payout": 0.192,
+   "created": "2026-10-06T20:08:33",
+   "reblogs": 0,
+   "replies": [],
+   "updated": "2026-10-06T20:08:33",
+   "category": "hive-105017",
+   "children": 1,
+   "permlink": "re-deanliu-1791317310452",
+   "community": "hive-105017",
+   "payout_at": "2026-10-13T20:08:33",
+   "blacklists": [],
+   "is_paidout": true,
+   "author_role": "guest",
+   "net_rshares": 2577141633387,
+   "percent_hbd": 10000,
+   "active_votes": [
+    {
+     "voter": "deanliu",
+     "rshares": 2577141633387
+    }
+   ],
+   "author_title": "",
+   "beneficiaries": [],
+   "json_metadata": {
+    "app": "denser/0.1",
+    "format": "markdown+html"
+   },
+   "parent_author": "deanliu",
+   "community_title": "HIVE CN 中文社区",
+   "parent_permlink": "can-hive-foster-a-global-standby-team-that-costs-nothing-to-keep",
+   "author_reputation": 79.82,
+   "author_payout_value": "0.096 HBD",
+   "max_accepted_payout": "1000000.000 HBD",
+   "curator_payout_value": "0.096 HBD",
+   "pending_payout_value": "0.000 HBD"
+  },
+  {
+   "url": "/hivefest/@hivefest.bcn26/hivefest-xi-visits-20-sept#@blocktrades/hf26-join-hf26-visit-057vxdiw-28r",
+   "body": "[+] @blocktrades is joining **Closing Drinks — SíSí Rooftop at The Social Hub**!\n\n<sub>Set via the [HiveFest XI Unconf tool](https://hivefe.st/program.html)</sub>",
+   "depth": 2,
+   "stats": {
+    "gray": false,
+    "hide": false,
+    "flag_weight": 0.0,
+    "total_votes": 0
+   },
+   "title": "RE: HiveFest XI — Explore Barcelona — Sun 20 Sept 2026 (all day)",
+   "author": "blocktrades",
+   "payout": 0.0,
+   "created": "2026-09-24T21:37:00",
+   "reblogs": 0,
+   "replies": [],
+   "updated": "2026-09-24T21:37:00",
+   "category": "hivefest",
+   "children": 0,
+   "permlink": "hf26-join-hf26-visit-057vxdiw-28r",
+   "payout_at": "2026-10-01T21:37:00",
+   "blacklists": [],
+   "is_paidout": true,
+   "net_rshares": 0,
+   "percent_hbd": 10000,
+   "active_votes": [],
+   "beneficiaries": [],
+   "json_metadata": {
+    "hf": {
+     "type": "join",
+     "joined": true,
+     "target": "gandalf/hf26-visit-057vxdiw-28r"
+    },
+    "app": "hivefest-unconf/1.0",
+    "tags": [
+     "hivefest"
+    ]
+   },
+   "parent_author": "gandalf",
+   "parent_permlink": "hf26-visit-057vxdiw-28r",
+   "author_reputation": 79.82,
+   "author_payout_value": "0.000 HBD",
+   "max_accepted_payout": "1000000.000 HBD",
+   "curator_payout_value": "0.000 HBD",
+   "pending_payout_value": "0.000 HBD"
+  }
+ ],
+ "id": 1
+}
