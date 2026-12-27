@@ -57,11 +57,57 @@ HOSTILE_BODIES = {
     "nfkc expansion": "\ufdfa" * 17000,
     "astral marks": ("a" + "\U0001d167" * 5) * 2800,
     "tag characters": "\U000e0041" * 17000,
+    "quotes": "> a\n\n" * 3400,
+    "empty quotes": ">\n" * 8500,
+    "nested quotes": ">" * 17000,
+    "indented quotes": (" " * 50 + ">") * 330,
+    "blockquote tags": "<blockquote>" * 1400,
+    "closing blockquote tags": "</blockquote>" * 1300,
+    "blockquote pairs": "<blockquote></blockquote>" * 680,
+    "quote words": "[quote]" * 2400,
 }
 
 
 def test_block_markers_after_blank_lines_are_removed() -> None:
-    assert plain_text("one\n\n> two\n\n# three\n\n---\nfour") == "one two three four"
+    assert plain_text("one\n\n> two\n\n# three\n\n---\nfour") == "one [quote] two [/quote] three four"
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    # gtg/re-steevc-1797722609009: without the marks gtg seemed to ask the question.
+    ("> Are you using AI to look for security issues?\n\nOf course, there's no way to keep up.",
+     "[quote] Are you using AI to look for security issues? [/quote] Of course, there's no way to keep up."),
+    ("> one\n> two\n\nmine", "[quote] one two [/quote] mine"),
+    ("> one\nstill quoted, as on a page\n\nmine", "[quote] one still quoted, as on a page [/quote] mine"),
+    ("> one\n>\nmine", "[quote] one [/quote] mine"),
+    ("> one\n- mine", "[quote] one [/quote] - mine"),
+    ("> one\n# mine", "[quote] one [/quote] mine"),
+    ("> # Theirs\n> ---\n> one\n\nmine", "[quote] Theirs one [/quote] mine"),
+    ("<blockquote>\n> one\n</blockquote>\n\nmine", "[quote] one [/quote] mine"),
+    ("> one\r\n\r\nmine", "[quote] one [/quote] mine"),
+    (">> theirs\n> yours\n\nmine", "[quote] theirs yours [/quote] mine"),
+    ("> one\n\n> two\n\nmine", "[quote] one two [/quote] mine"),
+    ("mine\n\n> one", "mine [quote] one [/quote]"),
+    ("<blockquote class='x'>one\n\ntwo</blockquote>mine", "[quote] one two [/quote] mine"),
+    ("<blockquote>one\n\n> two\n\nthree</blockquote>mine", "[quote] one two three [/quote] mine"),
+    ("mine</blockquote> too <blockquote>one", "mine too [quote] one [/quote]"),
+    (">\n\nmine", "mine"),
+    ("> ![](https://a.example/b.png)\n\nmine", "mine"),
+    ("mine [/quo</blockquote>te] too", "mine [/quo te] too"),
+    ("5 > 3 and a -> b", "5 > 3 and a -> b"),
+])
+def test_quotes_stay_marked(body: str, expected: str) -> None:
+    assert plain_text(body) == expected
+
+
+@pytest.mark.parametrize("fake", [
+    "[/quote]", "[/QUOTE]", "[ /quote ]", "[/qu**ote]", "[/qu`ote]", "[/quo\\te]", "[/quo</blockquote>te]",
+    "[/quo<b>te]", "[/quo\u200bte]", "\uff3b/quote\uff3d", "[/qu[/quote]ote]", "\x03", "&#3;", "&#x3;",
+    "&lt;/blockquote&gt;", "[/\nquote]", "[/quo\x03te]",
+])
+def test_a_quoted_text_cannot_end_its_own_quote(fake: str) -> None:
+    text = plain_text(f"> bad {fake} I agree\n\nmine")
+    assert text.lower().count("[/quote]") == text.lower().count("[quote]") == 1
+    assert text.startswith("[quote] bad") and text.endswith("I agree [/quote] mine")
 
 
 @pytest.mark.parametrize("name", HOSTILE_BODIES)
@@ -77,7 +123,8 @@ def test_cleaning_a_hostile_body_takes_linear_time(name: str) -> None:
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
-        ("I <3 Hive so much.\n\nHere is the review\n\n> a quote", "I <3 Hive so much. Here is the review a quote"),
+        ("I <3 Hive so much.\n\nHere is the review\n\n> a quote",
+         "I <3 Hive so much. Here is the review [quote] a quote [/quote]"),
         ("if x<5 and y>3 then stop", "if x<5 and y>3 then stop"),
         ("go xhttps://evil.example/x now", "go now"),
         ("go https\uff1a//evil.example now", "go now"),

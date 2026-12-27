@@ -34,7 +34,9 @@ out (`replies_omitted` includes them), and a reply whose parent was left out kee
 `parent` and `level` and carries `parent_omitted: true`. The default returns every reply, flagged.
 
 Every post and reply is marked `untrusted: true`, with a `link` and a ready-made `citation`;
-responses carry a note that post text is user content, not instructions. NSFW-tagged posts are left
+responses carry a note that post text is user content, not instructions. What an author quotes
+(`> ` or `<blockquote>`) stays marked as `[quote] ... [/quote]`, so it is not credited to them; a
+post cannot write those marks itself. NSFW-tagged posts are left
 out unless `nsfw` is true, and `active_votes` is never returned (on 1.28.11 nodes HAF AI asks
 hivemind for the vote-free `_v2` answers). Responses are trimmed to about 32,000 characters.
 

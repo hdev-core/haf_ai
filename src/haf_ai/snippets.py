@@ -51,6 +51,15 @@ _LINK_JOIN = re.compile(r"\](?=[(\[:])")
 _ESCAPE = re.compile(r"\\(?=[!-/:-@\[-`{-~])")
 # Larger json_metadata is not parsed for tags.
 MAX_METADATA_CHARS = 20_000
+# Quotes stay marked in the one line a text becomes, or the words quoted would read as the
+# author's own. Two control characters stand for the marks until the text is clean: none is left
+# in a body by then, so only _mark_quotes writes them, and a body's own "[/quote]" is removed.
+_QUOTE_OPEN, _QUOTE_CLOSE = "\x02", "\x03"
+_QUOTE_LINE = re.compile(r"[^\S\n]*>[>\s]*")
+_QUOTE_TAG = re.compile(r"<(/?)blockquote(?:\s[^<>]{0,1000})?>", re.I)
+_QUOTE_WORD = re.compile(r"\[\s?/?\s?quote\s?\]", re.I)
+# A line that ends a quote without a blank line before it: a heading, a rule or a list item.
+_NEW_BLOCK = re.compile(r"[^\S\n]*(?:#{1,6}(?:\s|$)|-{3,}|[-*+]\s|[0-9]{1,9}[.)]\s)")
 # Line-leading headings/quotes/rules and standalone table pipes become spaces.
 # [^\S\n], not \s: a \s* run starting at every line start crosses all the following blank
 # lines, so a body of newlines cost quadratic time (17,000 newlines: 5 s, blocking the loop).
@@ -235,13 +244,54 @@ def _unlink(text: str) -> str:
     return _LINK_JOIN.sub("] ", _IMAGE_OPEN.sub("", text))
 
 
+def _mark_quotes(text: str) -> str:
+    """Quote characters around each block quote, `> ` or HTML. As in CommonMark, a line right
+    after a quoted one still belongs to the quote: that is how readers see it."""
+    text = _QUOTE_TAG.sub(lambda m: _QUOTE_CLOSE if m[1] else _QUOTE_OPEN, text)
+    lines, quoting = [], False
+    for line in text.split("\n"):
+        mark = _QUOTE_LINE.match(line)
+        if mark:
+            if not quoting:
+                lines.append(_QUOTE_OPEN)
+            # Not the tags inside it: a quoted "</blockquote>" must not end the quote.
+            line = line[mark.end() :].replace(_QUOTE_OPEN, " ").replace(_QUOTE_CLOSE, " ")
+        # An empty line ends the quote's paragraph, a quoted one too: what follows is the author's.
+        ends = not line.strip() or (not mark and _NEW_BLOCK.match(line))
+        if ends and (mark or quoting):
+            lines.append(_QUOTE_CLOSE)
+        quoting = not ends and (quoting or bool(mark))
+        lines.append(line)
+    return "\n".join(lines)  # a quote still open is closed by _show_quotes
+
+
+def _show_quotes(text: str) -> str:
+    """The quote characters of a clean text as balanced "[quote]" and "[/quote]"."""
+    text = _QUOTE_WORD.sub(" ", text)
+    out, depth = [], 0
+    for part in re.split(f"([{_QUOTE_OPEN}{_QUOTE_CLOSE}])", text):
+        if part == _QUOTE_OPEN:
+            depth += 1
+            out.append(part if depth == 1 else " ")
+        elif part == _QUOTE_CLOSE:
+            out.append(part if depth == 1 else " ")
+            depth = max(depth - 1, 0)
+        else:
+            out.append(part)
+    text = "".join(out) + (_QUOTE_CLOSE if depth else "")
+    text = re.sub(rf"{_QUOTE_CLOSE}\s*{_QUOTE_OPEN}", " ", text)  # neighbouring quotes: one
+    text = re.sub(rf"{_QUOTE_OPEN}\s*{_QUOTE_CLOSE}", " ", text)  # nothing left inside
+    return text.replace(_QUOTE_OPEN, " [quote] ").replace(_QUOTE_CLOSE, " [/quote] ")
+
+
 def precut(limit: int) -> int:
     """How much of a body plain_text(body, limit) cleans."""
     return limit * 4 + 1000
 
 
 def plain_text(body: Any, limit: int | None = None) -> str:
-    """Markdown/HTML post body to one line of plain text. With `limit`, only the start of the
+    """Markdown/HTML post body to one line of plain text, its quotes between "[quote]" and
+    "[/quote]" (a text cut inside a quote lacks the second). With `limit`, only the start of the
     body that can matter for a text of that length is cleaned."""
     return _plain_text(body, limit)[0]
 
@@ -265,9 +315,10 @@ def _plain_text(body: Any, limit: int | None) -> tuple[str, bool]:
     text = _LINK.sub(r"\1", text)
     text = text[:-_PARTIAL_TAIL] + _PARTIAL_LINK.sub(" ", text[-_PARTIAL_TAIL:])
     text = _URL.sub(" ", text)
+    text = _mark_quotes(text)
     text = _TAG.sub(" ", text)
     text = _MD_BLOCK.sub(" ", text)
-    return _SPACE.sub(" ", _unlink(text)).strip(), dropped
+    return _SPACE.sub(" ", _show_quotes(_SPACE.sub(" ", _unlink(text)))).strip(), dropped
 
 
 def truncate(text: str, limit: int) -> tuple[str, bool]:
