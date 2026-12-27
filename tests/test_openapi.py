@@ -30,6 +30,8 @@ TOOLS = {
     "get_posts",
     "get_ranked_posts",
     "get_account_posts",
+    "get_account",
+    "communities",
     "similar_posts",
     "search_posts",
     "node_status",

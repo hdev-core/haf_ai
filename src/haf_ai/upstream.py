@@ -121,6 +121,12 @@ class Upstreams:
             # configuration error.
             if "account" in params and f"Account {params['account']} does not exist" in _assert_text(err):
                 raise HafAiError(ErrorCode.NOT_FOUND, f"no Hive account named {params['account']!r}")
+            # The same from get_profile, which names the missing account as a JSON key.
+            if "account" in params and f'"{params["account"]}": "account does not exist"' in _assert_text(err):
+                raise HafAiError(ErrorCode.NOT_FOUND, f"no Hive account named {params['account']!r}")
+            # Callers send only well-formed names, so an invalid one is a community that does not exist.
+            if method == "bridge.get_community" and "community name is not valid" in _assert_text(err):
+                raise HafAiError(ErrorCode.NOT_FOUND, f"no Hive community named {params.get('name')!r}")
             if "unknown method" in message:
                 raise UnknownMethod(ErrorCode.SOURCE_UNAVAILABLE, f"{method}: not served by this node")
             # The node gateway answers this when the hivemind backend is down behind HAProxy.

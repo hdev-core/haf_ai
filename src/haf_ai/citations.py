@@ -143,6 +143,12 @@ class Links:
     def direct(self, author: str, permlink: str) -> str:
         return f"{self.frontend_url}/@{author}/{quote(permlink, safe='')}"
 
+    def account(self, name: str) -> str:
+        return f"{self.frontend_url}/@{name}"
+
+    def community(self, name: str) -> str:
+        return f"{self.frontend_url}/trending/{name}"
+
     def counted(self, author: str, permlink: str) -> str:
         """The link a post is cited with: through the resolver when it is on."""
         if not self.resolver_url:

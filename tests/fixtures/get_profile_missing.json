@@ -1,0 +1,34 @@
+{
+ "error": {
+  "code": -32602,
+  "data": {
+   "assert_hash": "3c4d5e6f7a8b9c0d1e2f",
+   "code": 10,
+   "extension": {
+    "assertion_expression": "[{\"nosuchacct12345\": \"account does not exist\"}]"
+   },
+   "message": "Assert Exception",
+   "name": "assert_exception",
+   "stack": [
+    {
+     "context": {
+      "file": "",
+      "hostname": "",
+      "level": "error",
+      "line": 0,
+      "method": "",
+      "thread_name": "",
+      "timestamp": "2026-12-27T18:43:21"
+     },
+     "data": {
+      "category": "hivemind"
+     },
+     "format": ""
+    }
+   ]
+  },
+  "message": "Assert Exception:[{\"nosuchacct12345\": \"account does not exist\"}]"
+ },
+ "id": 1,
+ "jsonrpc": "2.0"
+}

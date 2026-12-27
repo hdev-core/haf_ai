@@ -9,7 +9,7 @@ daily click counts (below).
 It runs as a haf_api_node module (`deploy/haf_api_node/`), so any node operator can offer it at
 `https://<node>/haf-ai-api/mcp`.
 
-Status: Phase 0a (the pilot): eight tools.
+Status: Phase 0a (the pilot): ten tools.
 
 ## Tools
 
@@ -19,7 +19,9 @@ Status: Phase 0a (the pilot): eight tools.
 | `get_discussion(author, permlink, max_replies=100, reply_chars=500, exclude_low_quality=false)` | The same, from an author and permlink |
 | `get_posts(ids)` | Up to 20 posts by `author/permlink`. Up to 5 ids get 4000 characters of text each; more get 300-character snippets |
 | `get_ranked_posts(sort="trending", community=None, tag=None, limit=10, nsfw=False)` | hivemind's ranking: `trending`, `hot`, `created` or `payout`, optionally in one community (`hive-NNNNNN`) or tag |
-| `get_account_posts(author, limit=10, nsfw=False)` | One account's own newest posts (up to its latest 20), newest first; no replies or reblogs. `newest_created` dates its newest post even when that one is left out as NSFW |
+| `get_account_posts(author, limit=10, nsfw=False, sort="posts")` | One account's own newest posts (up to its latest 20), newest first; no replies or reblogs. `sort="comments"`: what it wrote under posts; `sort="replies"`: what others answered it, both with `in_reply_to`. `newest_created` dates the newest one even when it is left out as NSFW |
+| `get_account(account)` | One account's profile: display name, about, location, reputation, followers, post count, dates. Its own web links are not returned |
+| `communities(query=None, community=None, limit=10, nsfw=False)` | Communities whose title or description has every word of `query`, in hivemind's rank order, or the top ones; with `community` (`hive-NNNNNN`), that one with its description, rules and team |
 | `similar_posts(author, permlink, limit=10, nsfw=False, sort="relevance")` | Posts similar in meaning to a post (HiveSense; root posts only); `sort="recent"`: newest first |
 | `search_posts(query, limit=10, community=None, min_payout=None, nsfw=False, sort="relevance", since=None, until=None)` | Semantic search (HiveSense; root posts only; query up to 300 characters); re-ranked, see [Search ranking](#search-ranking) |
 | `node_status()` | hivemind's head block, how far HiveSense and haf_stats are behind it, and their versions |
