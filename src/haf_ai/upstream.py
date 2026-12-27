@@ -40,13 +40,17 @@ def _message(err: Any) -> str:
     return strip_invisible(" ".join(str(text or "").split()))[:200]
 
 
-def _is_post_not_found(err: dict[str, Any]) -> bool:
-    # hivemind reports a missing post as an assert: "Post a/p does not exist". An unknown
-    # observer account ("Account x does not exist") is a configuration error, not this.
+def _assert_text(err: dict[str, Any]) -> str:
     data = err.get("data")
     extension = data.get("extension") if isinstance(data, dict) else None
     expression = extension.get("assertion_expression", "") if isinstance(extension, dict) else ""
-    text = f"{expression} {err.get('message', '')}"
+    return f"{expression} {err.get('message', '')}"
+
+
+def _is_post_not_found(err: dict[str, Any]) -> bool:
+    # hivemind reports a missing post as an assert: "Post a/p does not exist". An unknown
+    # observer account ("Account x does not exist") is a configuration error, not this.
+    text = _assert_text(err)
     return "Post " in text and "does not exist" in text
 
 
@@ -113,6 +117,10 @@ class Upstreams:
             message = str(err.get("message", ""))
             if _is_post_not_found(err):
                 raise HafAiError(ErrorCode.NOT_FOUND, f"{method}: not found")
+            # The account asked about, by name: the same words about the observer are a
+            # configuration error.
+            if "account" in params and f"Account {params['account']} does not exist" in _assert_text(err):
+                raise HafAiError(ErrorCode.NOT_FOUND, f"no Hive account named {params['account']!r}")
             if "unknown method" in message:
                 raise UnknownMethod(ErrorCode.SOURCE_UNAVAILABLE, f"{method}: not served by this node")
             # The node gateway answers this when the hivemind backend is down behind HAProxy.

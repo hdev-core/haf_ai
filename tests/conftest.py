@@ -78,6 +78,8 @@ class FakeNode:
         self.has_v2 = False
         self.ranked = load("get_ranked_posts.json")
         self.ranked_v2 = load("get_ranked_posts_v2.json")
+        self.account_posts = load("get_account_posts.json")
+        self.account_missing = load("get_account_posts_missing.json")
         self.similar = load("hivesense_similar.json")
         self.search = load("hivesense_search.json")
         self.head_state = load("hivemind_db_head_state.json")
@@ -143,6 +145,10 @@ class FakeNode:
         if method == "bridge.get_ranked_posts":
             data = self.ranked_v2 if body["method"].endswith("_v2") else self.ranked
             return httpx.Response(200, json=data)
+        if method == "bridge.get_account_posts":
+            self.account_params = params
+            known = params["account"] == "blocktrades"
+            return httpx.Response(200, json=self.account_posts if known else self.account_missing)
         key = (params["author"], params["permlink"])
         if method == "bridge.get_discussion":
             if key == ROOT:

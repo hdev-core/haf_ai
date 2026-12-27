@@ -29,6 +29,7 @@ TOOLS = {
     "get_discussion",
     "get_posts",
     "get_ranked_posts",
+    "get_account_posts",
     "similar_posts",
     "search_posts",
     "node_status",

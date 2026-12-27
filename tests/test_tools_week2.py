@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import threading
 
 import pytest
 from mcp import Client
@@ -74,6 +75,99 @@ async def test_ranked_posts_skip_posts_whose_id_cannot_make_a_trusted_link(make_
         out = payload(await client.call_tool("get_ranked_posts", {"limit": 20}))
     assert all(p["permlink"] != "x?y=1#frag" for p in out["posts"])
     assert len(out["posts"]) == len(hostile["result"]) - 1
+
+
+# --- get_account_posts --------------------------------------------------------------
+
+
+async def test_account_posts_are_the_accounts_own_newest_first(make_server, node) -> None:
+    async with Client(make_server(observer="hive.blog")) as client:
+        out = payload(await client.call_tool("get_account_posts", {"author": "@BlockTrades", "limit": 3}))
+    created = [p["created"] for p in out["posts"]]
+    assert out["author"] == "blocktrades" and len(created) == 3
+    assert created == sorted(created, reverse=True) and created[0].startswith("2026-10-06")
+    assert all(p["author"] == "blocktrades" and p["untrusted"] and "active_votes" not in p for p in out["posts"])
+    assert node.account_params == {"sort": "posts", "account": "blocktrades", "limit": 20, "observer": "hive.blog"}
+
+
+async def test_account_posts_use_v2_where_the_node_serves_it(make_server, node) -> None:
+    node.has_v2 = True
+    async with Client(make_server()) as client:
+        result = await client.call_tool("get_account_posts", {"author": "blocktrades"})
+    assert not result.is_error and "bridge.get_account_posts" not in node.calls
+
+
+async def test_account_posts_never_show_another_authors_row(make_server, node) -> None:
+    node.account_posts["result"][0]["author"] = "someone-else"
+    async with Client(make_server()) as client:
+        out = payload(await client.call_tool("get_account_posts", {"author": "blocktrades"}))
+    assert len(out["posts"]) == 3 and {p["author"] for p in out["posts"]} == {"blocktrades"}
+
+
+async def test_account_posts_drop_nsfw_unless_asked(make_server, node) -> None:
+    node.account_posts["result"][0]["json_metadata"] = {"tags": ["nsfw"]}
+    async with Client(make_server()) as client:
+        hidden = payload(await client.call_tool("get_account_posts", {"author": "blocktrades"}))
+        shown = payload(await client.call_tool("get_account_posts", {"author": "blocktrades", "nsfw": True}))
+    assert hidden["filtered_out"] == 1 and len(hidden["posts"]) == 3 and len(shown["posts"]) == 4
+    # The newest post is the hidden one: the answer still says when it was.
+    newest = node.account_posts["result"][0]["created"]
+    assert hidden["newest_created"] == shown["newest_created"] == newest != hidden["posts"][0]["created"]
+
+
+async def test_account_posts_of_an_account_without_posts(make_server, node) -> None:
+    node.account_posts["result"] = []
+    async with Client(make_server()) as client:
+        out = payload(await client.call_tool("get_account_posts", {"author": "blocktrades"}))
+    assert out["posts"] == [] and out["newest_created"] is None
+
+
+@pytest.mark.parametrize(("tool", "args"), [("get_account_posts", {"author": "blocktrades"}), ("get_ranked_posts", {})])
+async def test_post_lists_in_flight_are_bounded_and_cleaned_off_the_loop(
+    make_server, node, monkeypatch, tool, args
+) -> None:
+    from haf_ai import server
+
+    now = most = 0
+    answer, cleaned_on, real = node.handler, set(), server._snippets
+
+    async def slow(request):
+        nonlocal now, most
+        now, most = now + 1, max(most, now + 1)
+        await asyncio.sleep(0.02)
+        now -= 1
+        return await answer(request)
+
+    def snippets(*a, **k):
+        cleaned_on.add(threading.current_thread().name.rsplit("_", 1)[0])
+        return real(*a, **k)
+
+    monkeypatch.setattr(node, "handler", slow)
+    monkeypatch.setattr(server, "_snippets", snippets)
+    async with Client(make_server()) as client:
+        results = await asyncio.gather(*(client.call_tool(tool, args) for _ in range(12)))
+        node.hivemind_gateway_down = True  # failed fetches give their slots back
+        failed = await asyncio.wait_for(asyncio.gather(*(client.call_tool(tool, args) for _ in range(6))), 5)
+        node.hivemind_gateway_down = False
+        again = await asyncio.wait_for(client.call_tool(tool, args), 5)
+    assert not any(r.is_error for r in [*results, again]) and all(r.is_error for r in failed)
+    assert most == server.THREADS_IN_FLIGHT and cleaned_on == {"haf-ai-clean"}
+
+
+async def test_account_posts_errors_are_typed(make_server, node) -> None:
+    async with Client(make_server()) as client:
+        missing = await client.call_tool("get_account_posts", {"author": "nosuchacct12345"})
+        bad_name = await client.call_tool("get_account_posts", {"author": "not a name " * 500})
+        too_many = await client.call_tool("get_account_posts", {"author": "blocktrades", "limit": 21})
+        # The node says the same words about a missing observer: that is not the caller's account.
+        observer = await client.call_tool("get_account_posts", {"author": "another-one"})
+        node.account_posts = {"jsonrpc": "2.0", "id": 1, "result": {"not": "a list"}}
+        shape = await client.call_tool("get_account_posts", {"author": "blocktrades"})
+    assert error_code(missing) == "not_found" and "nosuchacct12345" in str(missing.structured_content)
+    assert len(bad_name.structured_content["error"]["message"]) < 100
+    assert error_code(bad_name) == error_code(too_many) == "invalid_argument"
+    assert error_code(observer) != "not_found"
+    assert error_code(shape) == "source_unavailable"
 
 
 # --- similar_posts -------------------------------------------------------------------
