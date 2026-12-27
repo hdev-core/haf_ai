@@ -85,7 +85,8 @@ class FakeNode:
         self.profile = load("get_profile.json")
         self.profile_missing = load("get_profile_missing.json")
         self.community = load("get_community.json")
-        self.community_missing = load("get_community_missing.json")
+        self.community_missing = load("get_community_missing.json")  # hive-999999: no valid name
+        self.community_unregistered = load("get_community_unregistered.json")  # hive-300001
         self.communities = load("list_communities.json")
         self.similar = load("hivesense_similar.json")
         self.search = load("hivesense_search.json")
@@ -163,8 +164,8 @@ class FakeNode:
             known = params["account"] == "blocktrades"
             return httpx.Response(200, json=self.profile if known else self.profile_missing)
         if method == "bridge.get_community":
-            known = params["name"] == "hive-139531"
-            return httpx.Response(200, json=self.community if known else self.community_missing)
+            answers = {"hive-139531": self.community, "hive-999999": self.community_missing}
+            return httpx.Response(200, json=answers.get(params["name"], self.community_unregistered))
         if method == "bridge.list_communities":
             self.communities_params = params
             return httpx.Response(200, json=self.communities)

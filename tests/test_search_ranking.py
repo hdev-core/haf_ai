@@ -373,3 +373,4 @@ async def test_the_sorts_are_an_enum_in_the_tool_schema(make_server) -> None:
     assert tools["search_posts"]["properties"]["sort"]["enum"] == list(server.SEARCH_SORTS)
     assert tools["similar_posts"]["properties"]["sort"]["enum"] == list(server.SEARCH_SORTS)
     assert tools["get_ranked_posts"]["properties"]["sort"]["enum"] == list(server.RANKED_SORTS)
+    assert tools["get_account_posts"]["properties"]["sort"]["enum"] == ["posts", "comments", "replies"]

@@ -77,6 +77,12 @@ def test_every_example_is_a_valid_call_of_its_tool() -> None:
         jsonschema.validate(message["params"]["arguments"], schemas[f"{name}_arguments"])
 
 
+def test_the_account_example_names_a_real_account() -> None:
+    with make_client(FakeNode()) as test_client:
+        example = examples(test_client.get("/").json())["get_account"]["value"]
+    assert example["params"]["arguments"] == {"account": "hiveio"}
+
+
 def test_the_tools_list_example_is_answered_as_sent() -> None:
     document = spec()
     headers = {**HEADERS, "MCP-Protocol-Version": "2025-06-18"}

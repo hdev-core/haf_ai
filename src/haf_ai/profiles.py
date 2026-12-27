@@ -1,8 +1,8 @@
 """hivemind's account and community objects as small, citable, untrusted results.
 
 Their texts (display names, abouts, rules) are written by users, so they are cleaned as post text
-is. That removes every URL, so a profile's own website is not returned: only links this server
-builds are.
+is. That removes URLs, though not a bare domain such as example.com/x. A profile's website is not
+returned: the only links in a result are the ones this server builds.
 """
 
 from __future__ import annotations
@@ -18,12 +18,16 @@ ABOUT_CHARS = 300
 RULES_CHARS = 2000  # a community's description and its rules, each
 TEAM_MAX = 30
 TEAM_ROLES = ("owner", "admin", "mod")
+NUMBER_MAX = 1e15  # above any count or amount on Hive
 _DATE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}\Z")
 _LANG = re.compile(r"\A[a-z]{2,3}\Z")
 
 
 def _number(value: Any) -> int | float | None:
-    return value if isinstance(value, int | float) and not isinstance(value, bool) else None
+    """A finite number of a plausible size: JSON has no NaN or Infinity."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return value if abs(value) < NUMBER_MAX else None
 
 
 def _date(value: Any) -> str | None:
