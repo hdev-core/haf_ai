@@ -178,6 +178,33 @@ class Upstreams:
             raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"HiveSense returned HTTP {status}")
         return data
 
+    async def report(self, app: str, path: str, params: dict[str, Any]) -> Any:
+        """A GET of a report of haf_block_explorer ("hafbe-api") or haf_stats ("haf-stats-api")."""
+        root = self.settings.hafbe_url if app == "hafbe-api" else self.settings.haf_stats_url
+        if not root:
+            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"{app} is not configured")
+        status, data = await self._request(app, "GET", f"{root}{path}", params=params)
+        if status != 200:
+            message = _message(data) if isinstance(data, dict) else ""
+            if "does not exist" in message:
+                raise HafAiError(ErrorCode.NOT_FOUND, message)
+            if status == 400:
+                raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"{app} refused the request: {message}")
+            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"{app} on this node does not serve this report")
+        return data
+
+    async def hived_globals(self) -> dict[str, Any]:
+        """The chain's dynamic global properties."""
+        if not self.settings.hived_url:
+            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "hived is not configured")
+        method = "condenser_api.get_dynamic_global_properties"
+        body = {"jsonrpc": "2.0", "method": method, "params": [], "id": next(_ids)}
+        _, data = await self._request("hived", "POST", self.settings.hived_url, json=body)
+        result = data.get("result") if isinstance(data, dict) else None
+        if not isinstance(result, dict):
+            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "hived returned an unexpected shape")
+        return result
+
     async def get_json(self, url: str) -> Any:
         """A plain GET of a status endpoint (`/sync-status`, `/version`)."""
         status, data = await self._request("status", "GET", url)

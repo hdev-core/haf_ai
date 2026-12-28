@@ -2,14 +2,14 @@
 
 A read-only [MCP](https://modelcontextprotocol.io) server that lets AI assistants read Hive content
 through a HAF API node: hivemind for posts, threads, rankings, accounts and communities, HiveSense for semantic search, and
-haf_stats for sync status. It holds no Hive keys, signs no transactions and calls no LLM. Its only
+haf_block_explorer and haf_stats for reports (witnesses, proposals, network activity, HBD). It holds no Hive keys, signs no transactions and calls no LLM. Its only
 state, when an operator turns the citation resolver on, is the resolver's link-signing key and
 daily click counts (below).
 
 It runs as a haf_api_node module (`deploy/haf_api_node/`), so any node operator can offer it at
 `https://<node>/haf-ai-api/mcp`.
 
-Status: Phase 0a (the pilot): ten tools.
+Status: Phase 0a (the pilot): thirteen tools.
 
 ## Tools
 
@@ -24,6 +24,9 @@ Status: Phase 0a (the pilot): ten tools.
 | `communities(query=None, community=None, limit=10, nsfw=False)` | Communities whose title or about has every word of `query` (whole words), in hivemind's rank order, or the top ones; with `community` (`hive-NNNNNN`), that one, NSFW or not, with its description, rules and team |
 | `similar_posts(author, permlink, limit=10, nsfw=False, sort="relevance")` | Posts similar in meaning to a post (HiveSense; root posts only); `sort="recent"`: newest first |
 | `search_posts(query, limit=10, community=None, min_payout=None, nsfw=False, sort="relevance", since=None, until=None)` | Semantic search (HiveSense; root posts only; query up to 300 characters); re-ranked, see [Search ranking](#search-ranking) |
+| `witnesses(witness=None, limit=10)` | The witness ranking by votes, or one witness: votes in HP, voters, version, price feed, missed blocks, how its votes changed today and over 7 days by cause, and its latest votes |
+| `proposals(status="active", proposal_id=None, creator=None, limit=10)` | Funding proposals, most voted first: HBD asked per day and paid so far, votes in HP, and whether each is above the return proposal |
+| `network_stats(report, since=None, until=None, granularity=None)` | `active_accounts`, `votes`, `posts` or `hbd` over time, per `day`, `week` or `month`; see [Reports](#reports) |
 | `node_status()` | hivemind's head block, how far HiveSense and haf_stats are behind it, and their versions |
 
 Thread replies come depth-first with `parent` and `level`. Replies hivemind grays or hides
@@ -43,6 +46,17 @@ hivemind for the vote-free `_v2` answers). Responses are trimmed to about 32,000
 Errors come back as tool results, `{"error": {"code", "message"}}` with `isError` set:
 `invalid_argument`, `not_found`, `source_unavailable`, `busy` (with `retry_after_s`),
 `rate_limited` (with `retry_after_s`), `stale` and `cursor_expired`.
+
+### Reports
+
+`witnesses`, `proposals` and `network_stats` return the node's own reports
+([reports.py](src/haf_ai/reports.py)), made plain enough to quote: units in the field names (VESTS
+become HP at today's rate), each period's first and last day, `partial: true` on a period that is not
+over, and a `total` only of what can be added up (unique accounts cannot). `as_of` is the time of the
+last block the report covers, and `link` opens the raw report on `HAF_AI_PUBLIC_URL` (none without
+it). A range holds at most 40 periods, and an answer is kept for 5 minutes. haf_block_explorer records
+a removed vote and an expired one alike, so `latest_votes` cannot tell them apart; the changes by cause
+can. An older haf_block_explorer without the changes by cause leaves them out.
 
 **Search ranking.** HiveSense returns the closest texts in order, with no score, and its archive
 is mostly 2016-2019 posts. `search_posts` and `similar_posts` re-rank what it returns
@@ -139,7 +153,9 @@ Unset and empty both mean the default. An upstream is switched off with `off`.
 | `HAF_AI_NODE_URL` | `https://api.hive.blog` (any HAF API node serving hivemind and HiveSense) |
 | `HAF_AI_HIVEMIND_URL` | the node URL |
 | `HAF_AI_HIVESENSE_URL` | `{node}/hivesense-api` (`off`: no HiveSense; `get_posts` falls back to hivemind) |
-| `HAF_AI_HAF_STATS_URL` | `{node}/haf-stats-api` (`off`: left out of `node_status`) |
+| `HAF_AI_HAF_STATS_URL` | `{node}/haf-stats-api` (`off`: left out of `node_status`, and `network_stats` has only `hbd`) |
+| `HAF_AI_HAFBE_URL` | `{node}/hafbe-api` (`off`: no witnesses, proposals or HBD report) |
+| `HAF_AI_HIVED_URL` | the node URL (hived's JSON-RPC, for the HP value of VESTS; `off`: no witnesses or proposals) |
 | `HAF_AI_FRONTEND_URL` | `https://hive.blog` (links and citations) |
 | `HAF_AI_OBSERVER` | empty (the account whose mute lists filter results) |
 | `HAF_AI_TIMEOUT_S` / `HAF_AI_SEARCH_TIMEOUT_S` | `15` / `15` |

@@ -1,6 +1,6 @@
 # HAF AI: a read-only MCP server (https://modelcontextprotocol.io) that gives AI assistants
 # citable access to Hive content through this node's own APIs: hivemind (bridge.*) and
-# HiveSense, plus haf_stats for its node_status tool. It holds no Hive keys, signs no
+# HiveSense, plus haf_block_explorer and haf_stats for its reports. It holds no Hive keys, signs no
 # transactions and calls no LLM: one container, like drone, whose only state is the citation
 # resolver's link-signing key and daily click counts (a small SQLite file), plus, only with
 # HAF_AI_METRICS=on, usage counts (usage.sqlite3) and their pseudonym key (usage.key), on the
@@ -44,7 +44,10 @@ services:
       HAF_AI_PUBLIC_URL: ${HAF_AI_PUBLIC_URL:-https://${PUBLIC_HOSTNAME}}
       HAF_AI_HIVEMIND_URL: ${HAF_AI_HIVEMIND_URL:-http://haproxy:7002}
       HAF_AI_HIVESENSE_URL: ${HAF_AI_HIVESENSE_URL:-http://haproxy:7011}
-      # haf_stats is its own profile: with it on, set http://haproxy:7016 for node_status.
+      # Reports: haf_block_explorer (witnesses, proposals, HBD), and hived for the HP value of VESTS.
+      HAF_AI_HAFBE_URL: ${HAF_AI_HAFBE_URL:-http://haproxy:7005}
+      HAF_AI_HIVED_URL: ${HAF_AI_HIVED_URL:-http://haproxy:7008}
+      # haf_stats is its own profile: with it on, set http://haproxy:7016 for network_stats and node_status.
       HAF_AI_HAF_STATS_URL: ${HAF_AI_HAF_STATS_URL:-off}
       HAF_AI_FRONTEND_URL: ${HAF_AI_FRONTEND_URL:-https://hive.blog}
       # The citation resolver, off unless set: e.g. https://${PUBLIC_HOSTNAME}/haf-ai-api turns
