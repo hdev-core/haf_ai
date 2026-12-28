@@ -686,6 +686,7 @@ async def test_searches_queued_for_a_slot_still_share_one_call() -> None:
     assert results == ["found"] * 3 and calls == 2  # "other" once, "q" once
 
 
+@pytest.mark.usefixtures("no_recent_pool")
 async def test_a_busy_upstream_does_not_trip_the_breaker(make_server, node) -> None:
     node.search_error = (429, "slow down")
     async with Client(make_server()) as client:

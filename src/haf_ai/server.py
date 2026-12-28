@@ -60,8 +60,9 @@ SEARCH_FULL_POSTS = 40
 SEARCH_SORTS = ("relevance", "recent")
 # HiveSense ranks by text similarity alone, and its archive is mostly 2016-2019 posts, so for many
 # topics none of the closest 40 is recent. When fewer than RECENT_MIN of them are from the last
-# RECENT_MIN_DAYS, a second search asks for the closest posts of the last RECENT_WINDOW_DAYS
-# (HiveSense from-block/to-block, an exact scan of that window), in the same search slot.
+# RECENT_MIN_DAYS, the closest posts of the last RECENT_WINDOW_DAYS join them (HiveSense
+# from-block/to-block, an exact scan of that window). Most queries need that second search, so it
+# starts with the first, in the same search slot: one after the other took about 1 s longer.
 RECENT_MIN = 5
 RECENT_MIN_DAYS = 365
 RECENT_WINDOW_DAYS = 90
@@ -71,7 +72,7 @@ RECENT_WINDOW_DAYS = 90
 # queries against testapi (2026-12-22): 0.8 filled the top six with off-topic recent posts.
 RECENT_FACTOR = 0.5
 # The second search's own HTTP timeout: a 90-day scan answered in 2-5 s on testapi. Only the first
-# search's time is charged to the breaker's slow limit. The second search starts only when this
+# search's time is charged to the breaker's slow limit. The second search runs only when this
 # much of the first caller's wait is left (plus a second for the rest of the call): it must not
 # turn an answer the caller would get into a `busy`, and it is never cut short, since HiveSense
 # keeps scanning after HAF AI stops waiting and the slot would be freed while it still works.
@@ -947,39 +948,53 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             if pools is None:
 
                 async def fetch() -> dict[str, Any]:
-                    nonlocal recent_refused_at
                     started = time.monotonic()
                     if ranged:
                         extra = {k: v for k, v in zip(("from-block", "to-block"), window, strict=True) if v}
                         return {"all_time": await search(extra), "recent": [], "recent_days": None}
-                    all_time = await search({})
-                    only = {"all_time": all_time, "recent": [], "recent_days": None,
-                            "charged_s": time.monotonic() - started}
                     now = _now()
-                    refused = recent_refused_at is not None and time.monotonic() - recent_refused_at < RECENT_REFUSED_S
-                    # What is left of the first caller's wait, less a second for the rest of the call.
-                    left = settings.search_timeout_s - (time.monotonic() - called) - 1.0
-                    if (
-                        refused
-                        or left < RECENT_TIMEOUT_S
-                        or ranking.recent_count(all_time, now, RECENT_MIN_DAYS) >= RECENT_MIN
-                    ):
-                        return only
-                    try:
-                        recent = await search(
-                            {
-                                "from-block": _hivesense_time(now - timedelta(days=RECENT_WINDOW_DAYS)),
-                                "to-block": _hivesense_time(now),
-                            },
-                            timeout_s=RECENT_TIMEOUT_S,
+
+                    async def closest() -> tuple[list[dict[str, Any]], float]:
+                        return await search({}), time.monotonic() - started
+
+                    async def window_search() -> list[dict[str, Any]] | None:
+                        nonlocal recent_refused_at
+                        refused = (
+                            recent_refused_at is not None
+                            and time.monotonic() - recent_refused_at < RECENT_REFUSED_S
                         )
-                    except HafAiError as exc:
-                        # The all-time answer stands on its own: a failed second call costs only
-                        # the recent posts, and an outage reaches the breaker through the first
-                        # call. A refused date filter is not asked for again for a while.
-                        if exc.code is ErrorCode.INVALID_ARGUMENT:
-                            recent_refused_at = time.monotonic()
-                        log.warning("search_posts: the recent-window search failed: %s", exc.message)
+                        # What is left of the first caller's wait, less a second for the rest of the call.
+                        left = settings.search_timeout_s - (time.monotonic() - called) - 1.0
+                        if refused or left < RECENT_TIMEOUT_S:
+                            return None
+                        try:
+                            return await search(
+                                {
+                                    "from-block": _hivesense_time(now - timedelta(days=RECENT_WINDOW_DAYS)),
+                                    "to-block": _hivesense_time(now),
+                                },
+                                timeout_s=RECENT_TIMEOUT_S,
+                            )
+                        except HafAiError as exc:
+                            # The all-time answer stands on its own: a failed window search costs
+                            # only the recent posts, and an outage reaches the breaker through the
+                            # other one. A refused date filter is not asked for again for a while.
+                            if exc.code is ErrorCode.INVALID_ARGUMENT:
+                                recent_refused_at = time.monotonic()
+                            log.warning("search_posts: the recent-window search failed: %s", exc.message)
+                            return None
+
+                    # Together: whether the window is needed shows only in the first answer, and most
+                    # queries need it. Both are waited for even if one fails or is not needed, so the
+                    # slot is held until HiveSense is done with both.
+                    first, recent = await asyncio.gather(closest(), window_search(), return_exceptions=True)
+                    if isinstance(first, BaseException):
+                        raise first
+                    if isinstance(recent, BaseException):
+                        raise recent
+                    all_time, charged_s = first
+                    only = {"all_time": all_time, "recent": [], "recent_days": None, "charged_s": charged_s}
+                    if recent is None or ranking.recent_count(all_time, now, RECENT_MIN_DAYS) >= RECENT_MIN:
                         return only
                     return {**only, "recent": recent, "recent_days": RECENT_WINDOW_DAYS}
 

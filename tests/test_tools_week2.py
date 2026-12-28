@@ -244,6 +244,7 @@ async def test_search_refused_by_hivesense_is_invalid_argument(make_server, node
     assert error_code(result) == "invalid_argument"
 
 
+@pytest.mark.usefixtures("no_recent_pool")
 async def test_search_refusals_do_not_trip_the_breaker(make_server, node) -> None:
     node.search_error = (400, "the range holds too many posts; narrow it")
     async with Client(make_server()) as client:
@@ -254,6 +255,7 @@ async def test_search_refusals_do_not_trip_the_breaker(make_server, node) -> Non
     assert status["search_breaker"] == "closed"
 
 
+@pytest.mark.usefixtures("no_recent_pool")
 async def test_two_failed_searches_pause_that_client_only(make_server, node) -> None:
     node.search_error = (500, "embedding server error")
     async with Client(make_server()) as client:
