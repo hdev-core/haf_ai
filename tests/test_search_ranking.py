@@ -13,6 +13,8 @@ from mcp import Client
 
 from haf_ai import server
 from haf_ai.controls import CircuitBreaker, InFlightBudget, SearchRunner
+from haf_ai.errors import ErrorCode, HafAiError
+from haf_ai.upstream import Upstreams
 
 from .conftest import ROOT, as_client
 from .test_tools import payload
@@ -47,16 +49,15 @@ async def test_few_recent_matches_add_a_recent_window_search(make_server, node) 
         out = payload(await client.call_tool("search_posts", {"query": "gardening", "limit": 10}))
         again = payload(await client.call_tool("search_posts", {"query": "gardening", "limit": 10}))
     assert node.calls.count(SEARCH) == 2 and again["cached"]
-    ranged = node.raw_search_params[1]
+    (ranged,) = (p for p in node.raw_search_params if "from-block" in p)
     assert ranged["from-block"] == "2026-09-23 12:00:00" and ranged["to-block"] == "2026-12-22 12:00:00"
-    assert "from-block" not in node.raw_search_params[0]
     # The recent window's closest post joins below the best all-time match; old0 is listed once.
     order = authors(out)
     assert order[0] == "old0" and order.index("fresh") < order.index("old5") and order.count("old0") == 1
     assert out["recent_posts_searched_days"] == server.RECENT_WINDOW_DAYS and out["sort"] == "relevance"
 
 
-async def test_enough_recent_matches_skip_the_second_search(make_server, node) -> None:
+async def test_enough_recent_matches_leave_the_window_out(make_server, node) -> None:
     template = node.search[0]
     # Five posts from the last year (older than the 90-day window) are enough; four are not.
     node.search = [dated(template, f"new{i}", 200 + i) for i in range(5)]
@@ -65,9 +66,42 @@ async def test_enough_recent_matches_skip_the_second_search(make_server, node) -
         out = payload(await client.call_tool("search_posts", {"query": "gardening"}))
         node.search = node.search[:4] + [dated(template, "old", 2000)]
         four = payload(await client.call_tool("search_posts", {"query": "other"}))
-    assert node.calls.count(SEARCH) == 3
+    assert node.calls.count(SEARCH) == 4
     assert "never" not in authors(out) and "recent_posts_searched_days" not in out
     assert "never" in authors(four)
+
+
+async def test_the_two_searches_run_together(make_server, node) -> None:
+    template = node.search[0]
+    node.search = [dated(template, "old", 2000)]
+    node.ranged_search = [dated(template, "fresh", 3)]
+    node.search_delay_s = 0.5
+    async with Client(make_server()) as client:
+        started = time.monotonic()
+        out = payload(await client.call_tool("search_posts", {"query": "gardening"}))
+        elapsed = time.monotonic() - started
+    assert set(authors(out)) == {"old", "fresh"} and elapsed < 0.9
+
+
+@pytest.mark.parametrize("fails", [True, False])
+async def test_the_slot_is_held_until_both_searches_end(make_server, node, monkeypatch, fails) -> None:
+    """HiveSense still works on the window when the first search failed, or found enough."""
+    events: list[str] = []
+
+    async def hivesense_get(self, path, params, *, timeout_s=None):
+        if "from-block" in params:
+            await asyncio.sleep(0.1)
+            events.append("window done")
+            return []
+        if fails:
+            raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "down")
+        return [dated(node.search[0], f"new{i}", 1) for i in range(server.RECENT_MIN)]
+
+    monkeypatch.setattr(Upstreams, "hivesense_get", hivesense_get)
+    monkeypatch.setattr(InFlightBudget, "release", lambda self: events.append("slot free"))
+    async with Client(make_server()) as client:
+        result = await client.call_tool("search_posts", {"query": "gardening"})
+    assert result.is_error is fails and events == ["window done", "slot free"]
 
 
 def test_the_recent_pool_counts_less_than_the_all_time_one() -> None:
@@ -97,7 +131,9 @@ async def test_a_failed_recent_search_keeps_the_all_time_answer(make_server, nod
 
 
 async def test_a_slow_recent_search_times_out_and_is_not_charged(make_server, node, monkeypatch) -> None:
-    monkeypatch.setattr(server, "RECENT_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(server, "RECENT_TIMEOUT_S", 0.3)
+    charged: list[float] = []
+    monkeypatch.setattr(CircuitBreaker, "record", lambda self, client, **kw: charged.append(kw["elapsed_s"]))
     template = node.search[0]
     node.search = [dated(template, "old", 2000)]
     node.ranged_search = [dated(template, "late", 1)]
@@ -105,6 +141,7 @@ async def test_a_slow_recent_search_times_out_and_is_not_charged(make_server, no
     async with Client(make_server()) as client:
         out = payload(await client.call_tool("search_posts", {"query": "gardening"}))
     assert authors(out) == ["old"] and "recent_posts_searched_days" not in out
+    assert len(charged) == 1 and charged[0] < 0.3
 
 
 async def test_the_breaker_is_charged_only_the_time_given() -> None:

@@ -239,4 +239,4 @@ def no_recent_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     """One HiveSense call per search: the recent-window search never runs."""
     from haf_ai import server
 
-    monkeypatch.setattr(server, "RECENT_MIN", 0)
+    monkeypatch.setattr(server, "RECENT_TIMEOUT_S", float("inf"))

@@ -71,10 +71,10 @@ the one local user in stdio mode.
   turn) is held until HiveSense really finishes, even after the caller stopped waiting (`busy`,
   "still running": asking again later finds the result in the cache). HiveSense retries its
   embedding server for up to about 165 s; HAF AI gives the request 180 s at most.
-- A search with too few recent matches makes a second request (the 90-day window) in the same
-  slot, with its own 10 s timeout, only when that much of the caller's wait is left (plus a
-  second), so it is never cut short while HiveSense still works. Only the first request's time
-  counts toward the 10 s slow limit
+- A search makes a second request at the same time (the 90-day window), in the same slot, and uses
+  it when the first finds too few recent posts. It has its own 10 s timeout and starts only when
+  that much of the caller's wait is left (plus a second). So two searches at once are up to four
+  requests to HiveSense. Only the first request's time counts toward the 10 s slow limit
   below; a failed second request costs only the recent posts. A node that refuses the date filter
   is not asked for the window again for an hour.
 - In HTTP mode, each client may call `search_posts` and `similar_posts` 10 times a minute

@@ -586,6 +586,7 @@ def code_of(reply: dict[str, Any]) -> str:
 PROXY = {"peer": "10.0.0.2", "trusted_proxies": ("10.0.0.2",)}
 
 
+@pytest.mark.usefixtures("no_recent_pool")
 def test_http_clients_are_counted_apart() -> None:
     node = FakeNode()
     node.search_error = (500, "embedding server error")
