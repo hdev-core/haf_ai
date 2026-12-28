@@ -66,6 +66,8 @@ HOSTILE_BODIES = {
     "closing blockquote tags": "</blockquote>" * 1300,
     "blockquote pairs": "<blockquote></blockquote>" * 680,
     "quote words": "[quote]" * 2400,
+    "attributes": "<a b=" * 3400,
+    "one long attribute": "<a " + "b" * 17000,
     "nested quote words": "[quote" * 2400 + "]" * 2400,
 }
 
@@ -99,7 +101,7 @@ def test_block_markers_after_blank_lines_are_removed() -> None:
     # A URL goes with all that touches it: not with the mark.
     ("<blockquote>Theirs https://a.example/b</blockquote>\n\nmine", "[quote] Theirs [/quote] mine"),
     ('<blockquote>Theirs <a href="https://a.example">source</a></blockquote>\n\nmine',
-     "[quote] Theirs <a [/quote] mine"),
+     "[quote] Theirs source [/quote] mine"),
     ('<blockquote cite="https://a.example/b">Theirs</blockquote>\n\nmine', "[quote] Theirs [/quote] mine"),
     (">https://a.example/b theirs\n\nmine", "[quote] theirs [/quote] mine"),
     ("> theirs https://a.example/b\n\nmine", "[quote] theirs [/quote] mine"),
@@ -175,6 +177,20 @@ def test_no_tag_is_left_once_one_inside_it_is_removed(body: str) -> None:
     for text in (plain_text(body), snippets.clean_title(body) or ""):
         assert not re.search(r"<[/!]?[A-Za-z][^>]*>", text), text
     assert plain_text("a <b and <3") == "a <b and <3"
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ('Read <a href="https://a.example/b">the guide</a> first', "Read the guide first"),
+    ('Read <a href="https://a.example/b', "Read"),
+    ('<a href="/b" title="see this', ""),
+    ("Read <a hre", "Read"),
+    ("Read </cent", "Read"),
+    ("Read <img src='x.png' width=", "Read"),
+    ("Read <a href=https://a.example>https://b.example</a> first", "Read first"),
+    ("I <3 it, 2 <4 and x <y or z", "I <3 it, 2 <4 and x <y or z"),
+])
+def test_tags_around_urls_and_cut_tags_go_whole(body: str, expected: str) -> None:
+    assert plain_text(body) == expected
 
 
 def test_titles_and_abouts_carry_no_quote_marks() -> None:
