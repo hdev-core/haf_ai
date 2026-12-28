@@ -66,6 +66,7 @@ HOSTILE_BODIES = {
     "closing blockquote tags": "</blockquote>" * 1300,
     "blockquote pairs": "<blockquote></blockquote>" * 680,
     "quote words": "[quote]" * 2400,
+    "nested quote words": "[quote" * 2400 + "]" * 2400,
 }
 
 
@@ -131,7 +132,23 @@ def test_block_markers_after_blank_lines_are_removed() -> None:
     ("<BLOCKQUOTE>one</BLOCKQUOTE>mine", "[quote] one [/quote] mine"),
     ("<blockquote>\n> one</blockquote>\n\nmine", "[quote] one [/quote] mine"),
     ("> one\n<blockquote>two</blockquote>mine", "[quote] one two [/quote] mine"),
-    ("a <b\n\n> theirs > theirs\n\nmine", "a <b [quote] theirs > theirs [/quote] mine"),
+    ("a <b\n\n> theirs > theirs\n\nmine", "a b [quote] theirs > theirs [/quote] mine"),
+    ("a <b\r\n \r\n> theirs >\r\n\r\nmine", "a b [quote] theirs > [/quote] mine"),
+    ("a <b\n\n> theirs", "a b [quote] theirs [/quote]"),
+    ("a <b <blockquote>one</blockquote> > mine", "a <b [quote] one [/quote] mine"),
+    ("> one\r\ntheirs\r\rmine", "[quote] one theirs [/quote] mine"),
+    ("~~~ `x\n> a\n~~~\nmine", "~~~ x a ~~~ mine"),
+    # Code that ends leaves the quotes after it marked.
+    ("```a```\n\n> one\n\nmine", "a [quote] one [/quote] mine"),
+    ("```\r\na\r\n```\r\nb\r\n\r\n> one\r\n\r\nmine", "a b [quote] one [/quote] mine"),
+    ("1. ```\n   a\n   ```\n\n> one\n\nmine", "1. a [quote] one [/quote] mine"),
+    ("```\n- ```\n> a\n```\n\n> one\n\nmine", "- a [quote] one [/quote] mine"),
+    ("````\na\n```\n> b\n````\n\n> one\n\nmine", "a b [quote] one [/quote] mine"),
+    ("> ```one```\ntheirs\n\nmine", "[quote] one theirs [/quote] mine"),
+    ("> one\n> ---\nmine", "[quote] one [/quote] mine"),
+    ("> one\n<pre>mine</pre>", "[quote] one [/quote] mine"),
+    ("Use &lt;blockquote&gt; here.\n\nmine", "Use here. mine"),
+    ("<blockquote># Theirs</blockquote>mine", "[quote] Theirs [/quote] mine"),
     ("<img\n  width=100\n>\nmine", "mine"),
 ])
 def test_quotes_stay_marked(body: str, expected: str) -> None:
@@ -142,7 +159,7 @@ def test_quotes_stay_marked(body: str, expected: str) -> None:
     "[/quote]", "[/QUOTE]", "[ /quote ]", "[/qu**ote]", "[/qu`ote]", "[/quo\\te]", "[/quo</blockquote>te]",
     "[/quo<b>te]", "[/quo\u200bte]", "\uff3b/quote\uff3d", "[/qu[/quote]ote]", "\x03", "&#3;", "&#x3;",
     "&lt;/blockquote&gt;", "[/\nquote]", "[/quo\x03te]",
-    "[/<blockquote>quote]",
+    "[/<blockquote>quote]", "[/quote[quote]]", "[/[quote]quote]", "[/quote" * 9 + "]" * 9,
 ])
 def test_a_quoted_text_cannot_end_its_own_quote(fake: str) -> None:
     text = plain_text(f"> bad {fake} I agree\n\nmine")
@@ -150,8 +167,19 @@ def test_a_quoted_text_cannot_end_its_own_quote(fake: str) -> None:
     assert text.startswith("[quote] bad") and text.endswith("I agree [/quote] mine")
 
 
+@pytest.mark.parametrize("body", [
+    "<img src=x onerror=alert(1)<b> >", "<img src=x <i <b> > >", "</a <b> >", "<<a b>>", "</<a b>",
+    "<img src=x onerror=alert(1)\n\n> y >", "<img src=x <blockquote>\n1. > y >",
+])
+def test_no_tag_is_left_once_one_inside_it_is_removed(body: str) -> None:
+    for text in (plain_text(body), snippets.clean_title(body) or ""):
+        assert not re.search(r"<[/!]?[A-Za-z][^>]*>", text), text
+    assert plain_text("a <b and <3") == "a <b and <3"
+
+
 def test_titles_and_abouts_carry_no_quote_marks() -> None:
     assert snippets.clean_title("[/quote] hi [quote] x") == "hi x"
+    assert snippets.clean_title("a [quote[quote]] b") == "a b"
     assert snippets.cut_text("> builder [quote] | gamer", 300, quotes=False)[0] == "builder gamer"
 
 

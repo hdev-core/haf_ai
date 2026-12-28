@@ -43,6 +43,7 @@ _URL = re.compile(r"(?<!\S)\S*?(?:(?:https?|ipfs|javascript)\s*(?::|\.?//)|www\.
 # what an HTML-rendering client would hide, the model would still read.
 # Nor the quote characters (below): a stray "<b" must not take one along.
 _TAG = re.compile(r"<!--|</?[A-Za-z][^<>\x02\x03]{0,1000}>")
+_TAG_OPEN = re.compile(r"<[</!]*(?=[A-Za-z-])")
 # Link and image syntax the patterns above left (a title in the target, nested brackets, a
 # protocol-relative target, alt text past 300 characters) is broken apart, so no client
 # renders it: "![" loses its "!", and "](", "][" and "]:" get a space.
@@ -62,17 +63,24 @@ QUOTE_NOTE = (
 )
 # The marks written in a body or a title, which would pass for HAF AI's.
 _QUOTE_WORD = re.compile(r"\[\s{0,3}/?\s{0,3}quote\s{0,3}\]", re.I)
+_ITEM = r"(?:[-*+]|[0-9]{1,9}[.)])"  # a list item's mark
 # A quoted line, on its own or as a list item ("1. > question").
-_QUOTE_LINE = re.compile(r"[^\S\n]*((?:[-*+]|[0-9]{1,9}[.)])[^\S\n]+)?>[>\s]*")
+_QUOTE_LINE = re.compile(rf"[^\S\n]*({_ITEM}[^\S\n]+)?>[>\s]*")
 # <blockquote> outside inline code.
 _QUOTE_TAG = re.compile(r"`[^`\n]{0,500}`|<(/?)blockquote(?:\s[^<>]{0,1000})?>", re.I)
-_FENCE = re.compile(r"[^\S\n]*(```|~~~)(.*)")
-_HEADING = re.compile(r"[^\S\n]*#{1,6}(?:\s|$)")
-# A line that ends a quote with no blank line before it: a heading, a rule, a list item or HTML
-# that starts a block.
+# The same tag written to be read, not to quote.
+_SHOWN_QUOTE_TAG = re.compile(r"&lt;/?blockquote\s{0,3}&gt;", re.I)
+# A code fence, on its own or as a list item, and what follows it.
+_FENCE = re.compile(rf"[^\S\n]*({_ITEM}[^\S\n]+)?(`{{3,}}|~{{3,}})(.*)")
+_BLANK_LINE = re.compile(r"\n[^\S\n]*\n")
+# A heading or a rule: a block of one line.
+_ONE_LINE = r"#{1,6}(?:\s|$)|(?:-[^\S\n]*){3,}$|(?:\*[^\S\n]*){3,}$|(?:_[^\S\n]*){3,}$"
+_ONE_LINE_BLOCK = re.compile(rf"[^\S\n]*(?:{_ONE_LINE})")
+# A line that ends a quote with no blank line before it: one of those, a list item or HTML that
+# starts a block.
 _NEW_BLOCK = re.compile(
-    r"[^\S\n]*(?:#{1,6}(?:\s|$)|(?:-[^\S\n]*){3,}$|(?:\*[^\S\n]*){3,}$|(?:_[^\S\n]*){3,}$"
-    r"|(?:[-*+]|[0-9]{1,9}[.)])\s|</?(?:div|hr|p|table|ul|ol|h[1-6])\b)",
+    rf"[^\S\n]*(?:{_ONE_LINE}|{_ITEM}\s"
+    r"|</?(?:div|hr|p|pre|table|ul|ol|dl|h[1-6]|section|article|aside|header|footer|figure|iframe|video)\b)",
     re.I,
 )
 # Line-leading headings/quotes/rules and standalone table pipes become spaces.
@@ -256,6 +264,9 @@ def _readable(text: str, cut: int | None = None) -> str:
 
 
 def _unlink(text: str) -> str:
+    # What _TAG left of a tag inside a tag ("<img src=x <b> >") is one again without the inner.
+    end = text.rfind(">") + 1
+    text = _TAG_OPEN.sub("", text[:end]) + text[end:]
     return _LINK_JOIN.sub("] ", _IMAGE_OPEN.sub("", text))
 
 
@@ -263,9 +274,14 @@ def _quote_tags(text: str) -> str:
     def mark(match: re.Match[str]) -> str:
         if match[1] is None:  # inline code
             return match[0]
-        return f" {_QUOTE_CLOSE if match[1] else _QUOTE_OPEN} "
+        return f"\n{_QUOTE_CLOSE if match[1] else _QUOTE_OPEN}\n"
 
     return _QUOTE_TAG.sub(mark, text)
+
+
+def _opens_code(fence: re.Match[str] | None) -> bool:
+    """Not "```code```" at a line start, which is inline code."""
+    return fence is not None and not (fence[2][0] == "`" and "`" in fence[3])
 
 
 def _mark_quotes(text: str) -> str:
@@ -274,8 +290,10 @@ def _mark_quotes(text: str) -> str:
 
     Runs on the raw text: later steps remove what stands next to a mark (a URL up to the next
     space), and with it the mark. Each mark is a word of its own for the same reason."""
-    # A ">" that ends a tag begun on a line above is no quote.
-    text = _TAG.sub(lambda m: m[0] if "\n\n" in m[0] else m[0].replace("\n", " "), text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # A ">" that ends a tag begun on a line above is no quote. No tag goes on past a blank line:
+    # there the "<" goes, or it would open a tag once a mark took the place of that ">".
+    text = _TAG.sub(lambda m: m[0][1:] if _BLANK_LINE.search(m[0]) else m[0].replace("\n", " "), text)
     lines: list[str] = []
     quoting = False
     fenced = ""  # the fence of the code block the line is in
@@ -292,11 +310,11 @@ def _mark_quotes(text: str) -> str:
             end_quote()
             continue
         fence = _FENCE.match(line)
-        if fence or fenced:
+        if fenced or _opens_code(fence):
             end_quote()
-            if not fenced and fence:
-                fenced = fence[1]
-            elif fence and fence[1] == fenced and not fence[2].strip("`~ \t"):  # "```text" only opens
+            if fence and not fenced:
+                fenced = fence[2]
+            elif fence and not fence[1] and fence[2].startswith(fenced) and not fence[3].strip():
                 fenced = ""
             lines.append(line)
             continue
@@ -312,7 +330,7 @@ def _mark_quotes(text: str) -> str:
                 quoting = True
             # Its tags stay out: a "</blockquote>" someone wrote must not end the quote of them.
             lines.append(rest)
-            if not rest or _HEADING.match(rest) or _FENCE.match(rest):
+            if not rest or _ONE_LINE_BLOCK.match(rest) or _opens_code(_FENCE.match(rest)):
                 end_quote()
             continue
         if not line.strip() or tagged != line or _NEW_BLOCK.match(line):
@@ -321,6 +339,15 @@ def _mark_quotes(text: str) -> str:
             depth = depth + 1 if char == _QUOTE_OPEN else max(depth - (char == _QUOTE_CLOSE), 0)
         lines.append(tagged)
     return "\n".join(lines)
+
+
+def _no_quote_words(text: str) -> str:
+    """The text without "[quote]" and "[/quote]", also where removing one leaves another."""
+    for _ in range(3):
+        text, found = _QUOTE_WORD.subn(" ", _SPACE.sub(" ", text))
+        if not found:
+            return text
+    return text.replace("[", " ")
 
 
 def _show_quotes(text: str) -> str:
@@ -339,8 +366,7 @@ def _show_quotes(text: str) -> str:
     text = "".join(out) + (_QUOTE_CLOSE if depth else "")
     text = re.sub(rf"{_QUOTE_CLOSE}\s*{_QUOTE_OPEN}", " ", text)  # neighbouring quotes: one
     text = re.sub(rf"{_QUOTE_OPEN}\s*{_QUOTE_CLOSE}", " ", text)  # nothing left inside
-    text = _QUOTE_WORD.sub(" ", _SPACE.sub(" ", text))
-    return text.replace(_QUOTE_OPEN, " [quote] ").replace(_QUOTE_CLOSE, " [/quote] ")
+    return _no_quote_words(text).replace(_QUOTE_OPEN, " [quote] ").replace(_QUOTE_CLOSE, " [/quote] ")
 
 
 def precut(limit: int) -> int:
@@ -366,6 +392,8 @@ def cut_text(body: Any, limit: int, quotes: bool = True) -> tuple[str, bool]:
 
 def _plain_text(body: Any, limit: int | None, quotes: bool = True) -> tuple[str, bool]:
     text = body if isinstance(body, str) else ""
+    if quotes:
+        text = _SHOWN_QUOTE_TAG.sub(" ", text)
     text, dropped = _normalised(text, None if limit is None else precut(limit))
     if quotes:
         text = _mark_quotes(text)
@@ -408,7 +436,7 @@ def clean_title(title: Any) -> str | None:
     text = _LINK.sub(r"\1", text)
     text = _URL.sub(" ", text)
     text = _TAG.sub(" ", text)
-    text = _QUOTE_WORD.sub(" ", _SPACE.sub(" ", _unlink(text)))
+    text = _no_quote_words(_unlink(text))
     return truncate(_SPACE.sub(" ", text).strip(), TITLE_CHARS)[0] or None
 
 
