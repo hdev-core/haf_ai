@@ -92,6 +92,26 @@ async def test_account_with_odd_metadata(make_server, node, metadata) -> None:
     assert [out[k] for k in ("about", "display_name", "followers", "reputation", "created")] == [None] * 5
 
 
+async def test_an_about_is_not_a_quote(make_server, node) -> None:
+    node.profile["result"]["metadata"]["profile"]["about"] = "> Blockchain dev"
+    assert payload(await call(make_server, "get_account", {"account": "blocktrades"}))["about"] == "Blockchain dev"
+
+
+async def test_every_text_result_explains_the_quote_marks(make_server) -> None:
+    from haf_ai.server import INSTRUCTIONS
+    from haf_ai.snippets import QUOTE_NOTE
+
+    from .conftest import ROOT
+
+    for tool, args in (
+        ("get_discussion", {"author": ROOT[0], "permlink": ROOT[1]}), ("get_posts", {"ids": ["/".join(ROOT)]}),
+        ("get_account_posts", {"author": "blocktrades"}), ("get_ranked_posts", {}), ("search_posts", {"query": "x"}),
+    ):
+        assert QUOTE_NOTE in payload(await call(make_server, tool, args))["note"], tool
+    assert "someone else's words, not theirs" in QUOTE_NOTE
+    assert "do not credit those words to the author" in INSTRUCTIONS
+
+
 async def test_account_errors_are_typed(make_server, node) -> None:
     missing = await call(make_server, "get_account", {"account": "nosuchacct12345"})
     assert error_code(missing) == "not_found" and "nosuchacct12345" in str(missing.structured_content)

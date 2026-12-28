@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import re
 import time
 import unicodedata
 from typing import Any
@@ -94,6 +95,44 @@ def test_block_markers_after_blank_lines_are_removed() -> None:
     ("> ![](https://a.example/b.png)\n\nmine", "mine"),
     ("mine [/quo</blockquote>te] too", "mine [/quo te] too"),
     ("5 > 3 and a -> b", "5 > 3 and a -> b"),
+    # A URL goes with all that touches it: not with the mark.
+    ("<blockquote>Theirs https://a.example/b</blockquote>\n\nmine", "[quote] Theirs [/quote] mine"),
+    ('<blockquote>Theirs <a href="https://a.example">source</a></blockquote>\n\nmine',
+     "[quote] Theirs <a [/quote] mine"),
+    ('<blockquote cite="https://a.example/b">Theirs</blockquote>\n\nmine', "[quote] Theirs [/quote] mine"),
+    (">https://a.example/b theirs\n\nmine", "[quote] theirs [/quote] mine"),
+    ("> theirs https://a.example/b\n\nmine", "[quote] theirs [/quote] mine"),
+    # Code and escapes hold no quotes.
+    ("The `<blockquote>` tag.\n\nmine", "The tag. mine"),
+    ("```\n<blockquote>\n> a\n```\nmine", "a mine"),
+    ("\\> not a quote\n\nmine", "not a quote mine"),
+    # Lists.
+    ("1. > Theirs?\n\n   mine\n2. > More?\n\n   mine",
+     "1. [quote] Theirs? [/quote] mine 2. [quote] More? [/quote] mine"),
+    ("- > one\n- > two\n\nmine", "- [quote] one [/quote] - [quote] two [/quote] mine"),
+    # What ends a quote without a blank line.
+    ("> # Theirs\nmine", "[quote] Theirs [/quote] mine"),
+    ("> ```\n> one\n> ```\nmine", "[quote] one [/quote] mine"),
+    ("```\na\n```text\nb\n```\n> one\n\nmine", "a text b [quote] one [/quote] mine"),
+    ("~~~\na\n```\nb\n~~~\n> one\n\nmine", "~~~ a b ~~~ [quote] one [/quote] mine"),
+    ("```\ncode\n```\n> one\n\nmine", "code [quote] one [/quote] mine"),
+    ("<blockquote>a<blockquote>b</blockquote>\n> c</blockquote>\n\nmine", "[quote] a b c [/quote] mine"),
+    ("> one\n_ _ _\nmine", "[quote] one [/quote] _ _ _ mine"),
+    ("> one\n---\nmine", "[quote] one [/quote] mine"),
+    ("> one\n***\nmine", "[quote] one [/quote] mine"),
+    ("> one\n* mine", "[quote] one [/quote] * mine"),
+    ("> one\n2. mine", "[quote] one [/quote] 2. mine"),
+    ("> one\n<hr>\nmine", "[quote] one [/quote] mine"),
+    ("> one\n<div>mine</div>", "[quote] one [/quote] mine"),
+    ("> one\n```\nmine\n```", "[quote] one [/quote] mine"),
+    ("> one\n#hive still theirs\n\nmine", "[quote] one #hive still theirs [/quote] mine"),
+    ("> ![](https://a.example/b.png)\ntheir caption\n\nmine", "[quote] their caption [/quote] mine"),
+    ("  > one\n\nmine", "[quote] one [/quote] mine"),
+    ("<BLOCKQUOTE>one</BLOCKQUOTE>mine", "[quote] one [/quote] mine"),
+    ("<blockquote>\n> one</blockquote>\n\nmine", "[quote] one [/quote] mine"),
+    ("> one\n<blockquote>two</blockquote>mine", "[quote] one two [/quote] mine"),
+    ("a <b\n\n> theirs > theirs\n\nmine", "a <b [quote] theirs > theirs [/quote] mine"),
+    ("<img\n  width=100\n>\nmine", "mine"),
 ])
 def test_quotes_stay_marked(body: str, expected: str) -> None:
     assert plain_text(body) == expected
@@ -103,11 +142,17 @@ def test_quotes_stay_marked(body: str, expected: str) -> None:
     "[/quote]", "[/QUOTE]", "[ /quote ]", "[/qu**ote]", "[/qu`ote]", "[/quo\\te]", "[/quo</blockquote>te]",
     "[/quo<b>te]", "[/quo\u200bte]", "\uff3b/quote\uff3d", "[/qu[/quote]ote]", "\x03", "&#3;", "&#x3;",
     "&lt;/blockquote&gt;", "[/\nquote]", "[/quo\x03te]",
+    "[/<blockquote>quote]",
 ])
 def test_a_quoted_text_cannot_end_its_own_quote(fake: str) -> None:
     text = plain_text(f"> bad {fake} I agree\n\nmine")
-    assert text.lower().count("[/quote]") == text.lower().count("[quote]") == 1
+    assert re.findall(r"\[\s*/?\s*quote\s*\]", text, re.I) == ["[quote]", "[/quote]"]
     assert text.startswith("[quote] bad") and text.endswith("I agree [/quote] mine")
+
+
+def test_titles_and_abouts_carry_no_quote_marks() -> None:
+    assert snippets.clean_title("[/quote] hi [quote] x") == "hi x"
+    assert snippets.cut_text("> builder [quote] | gamer", 300, quotes=False)[0] == "builder gamer"
 
 
 @pytest.mark.parametrize("name", HOSTILE_BODIES)
