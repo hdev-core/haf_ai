@@ -32,6 +32,8 @@ _LINK_DEF = re.compile(r"^[ \t]{0,3}\[[^\[\]\n]{1,300}\]:[ \t]*\S+.*$", re.M)
 # only the tail of the text can hold one.
 _PARTIAL_LINK = re.compile(rf"!?\[{_TEXT}(\]\({_TARGET})?\s*\Z")
 _PARTIAL_TAIL = 2400
+# A tag cut there too ('<a href="https://pea', "<cen"): its name, and attributes if it has any.
+_PARTIAL_TAG = re.compile(r"</?[A-Za-z][A-Za-z0-9]{0,15}(?:\s+[A-Za-z-]*(?:\s*=[^<>\x02\x03]*)?)?\Z")
 # Any token holding a scheme, wherever it starts ("xhttps://", "_https://", "javascript:").
 # Text is NFKC-normalised first, so look-alikes (a full-width colon, the one-dot leader) are
 # caught as the plain characters.
@@ -403,7 +405,10 @@ def _plain_text(body: Any, limit: int | None, quotes: bool = True) -> tuple[str,
     text = _LINK_DEF.sub(" ", text)
     text = _IMAGE.sub(" ", text)
     text = _LINK.sub(r"\1", text)
-    text = text[:-_PARTIAL_TAIL] + _PARTIAL_LINK.sub(" ", text[-_PARTIAL_TAIL:])
+    tail = _PARTIAL_TAG.sub(" ", _PARTIAL_LINK.sub(" ", text[-_PARTIAL_TAIL:]))
+    # Whole tags before the URLs: a URL runs to the next space, so the one in '<a href="...">source'
+    # took the ">" and the word, and left "<a".
+    text = _TAG.sub(" ", text[:-_PARTIAL_TAIL] + tail)
     text = _URL.sub(" ", text)
     text = _TAG.sub(" ", text)
     text = _MD_BLOCK.sub(" ", text)
