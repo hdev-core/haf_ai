@@ -36,7 +36,8 @@ def _date(value: Any) -> str | None:
 
 
 def _text(value: Any, limit: int = ABOUT_CHARS) -> str | None:
-    return cut_text(value, limit)[0] or None
+    """No quote marks: an "about" is shown as plain text, where ">" is only a character."""
+    return cut_text(value, limit, quotes=False)[0] or None
 
 
 def _dict(value: Any) -> dict[str, Any]:
