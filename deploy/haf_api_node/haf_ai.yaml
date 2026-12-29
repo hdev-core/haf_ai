@@ -15,7 +15,7 @@
 # haf_ai block of .env.example) and add the profile to COMPOSE_PROFILES beside the node's
 # others (it needs `servers`, for HAProxy), e.g. COMPOSE_PROFILES=core,servers,apps,haf-ai.
 #
-# Soft dependencies only: hivemind and HiveSense being down makes the tools answer
+# Soft dependencies only: hivemind, HiveSense or a report's app being down makes the tools answer
 # `source_unavailable`, not the container unhealthy. /health is liveness only.
 # Settings: the values after `:-` are this node's defaults. Where one differs from the app's
 # own (the upstream URLs, the trusted proxy, the allowed hosts) it is because the app runs
@@ -44,7 +44,8 @@ services:
       HAF_AI_PUBLIC_URL: ${HAF_AI_PUBLIC_URL:-https://${PUBLIC_HOSTNAME}}
       HAF_AI_HIVEMIND_URL: ${HAF_AI_HIVEMIND_URL:-http://haproxy:7002}
       HAF_AI_HIVESENSE_URL: ${HAF_AI_HIVESENSE_URL:-http://haproxy:7011}
-      # Reports: haf_block_explorer (witnesses, proposals, HBD), and hived for the HP value of VESTS.
+      # Reports: haf_block_explorer (witnesses, proposals, HBD), and hived for the HP value of VESTS
+      # and HBD's debt ratio.
       HAF_AI_HAFBE_URL: ${HAF_AI_HAFBE_URL:-http://haproxy:7005}
       HAF_AI_HIVED_URL: ${HAF_AI_HIVED_URL:-http://haproxy:7008}
       # haf_stats is its own profile: with it on, set http://haproxy:7016 for network_stats and node_status.

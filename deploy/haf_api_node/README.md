@@ -144,7 +144,7 @@ The block:
 # HAF_AI_METRICS=off          # on: usage metrics on the haf_ai_data volume (README: usage metrics)
 # HAF_AI_HAF_STATS_URL=http://haproxy:7016   # with the haf-stats profile on
 # HAF_AI_HAFBE_URL=http://haproxy:7005       # witnesses, proposals and HBD reports (off: without them)
-# HAF_AI_HIVED_URL=http://haproxy:7008       # hived, for the HP value of VESTS
+# HAF_AI_HIVED_URL=http://haproxy:7008       # hived, for the HP value of VESTS and HBD's debt ratio
 # HAF_AI_RATE_LIMIT_PER_MIN=60
 # HAF_AI_SEARCH_RATE_LIMIT_PER_MIN=10
 # HAF_AI_BREAKER_CLIENTS=3   # distinct clients with bad searches before search pauses for all
@@ -204,6 +204,15 @@ uses a plain HTTP check.
 
 After a change to the Caddy, Varnish or HAProxy configuration, which `up -d` does not notice:
 `docker compose restart caddy varnish haproxy`.
+
+## Upgrading
+
+Replace `haf_ai.yaml` together with the image. A setting that a new version needs reaches the
+container only through this file: with an older one, `.env` cannot set it. Bumping only
+`HAF_AI_VERSION` to a version with the reports leaves `HAF_AI_HAFBE_URL` and `HAF_AI_HIVED_URL`
+unset, so they fall back to paths under `HAF_AI_NODE_URL` (HAProxy's hivemind port, which serves
+neither), and `witnesses`, `proposals` and the `hbd` report fail. `node_status` then shows
+`haf_block_explorer` as not available.
 
 ## Not added yet
 

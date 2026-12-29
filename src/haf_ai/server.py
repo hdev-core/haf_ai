@@ -665,8 +665,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
         tag, not both. limit 1-20 (default 10). NSFW-tagged posts are left out unless nsfw is true.
         """
         try:
-            if sort not in RANKED_SORTS:
-                raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"sort must be one of {', '.join(RANKED_SORTS)}")
+            _one_of(sort, RANKED_SORTS, "sort")
             limit = _bounded(limit, 1, LIST_MAX, "limit")
             if community and tag:
                 raise HafAiError(ErrorCode.INVALID_ARGUMENT, "give community or tag, not both")
@@ -709,8 +708,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
         try:
             author = _check_account(author)
             limit = _bounded(limit, 1, LIST_MAX, "limit")
-            if sort not in ACCOUNT_SORTS:
-                raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"sort must be one of {', '.join(ACCOUNT_SORTS)}")
+            _one_of(sort, ACCOUNT_SORTS, "sort")
             # Whose rows these must be: replies are by others, to the account.
             whose = "parent_author" if sort == "replies" else "author"
             items, dropped, newest = await post_list(
@@ -1048,10 +1046,10 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
     async def witnesses(witness: str | None = None, limit: int = LIST_DEFAULT) -> CallToolResult:
         """Hive witnesses (block producers): the ranking by votes, or one witness in detail.
 
-        Neither argument: the top 10 (limit 1-20) with votes in HP, voters, version, price feed and
-        missed blocks. witness: that account only, plus how its votes changed today and over 7 days,
-        by cause (votes cast or removed, power ups and downs, proxies, expired votes), and the latest
-        votes it won or lost.
+        Neither argument: the top 10 (limit 1-20) with votes in HP and their change over 7 days, rank
+        now and 7 days ago, voters, version, price feed and missed blocks. witness: that account only,
+        plus how its votes changed today and over 7 days, by cause (votes cast or removed, power ups
+        and downs, proxies, expired votes).
         """
         try:
             if witness:
@@ -1070,7 +1068,8 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
         """Hive funding proposals (the Decentralized Hive Fund), most voted first.
 
         Each has its subject, creator, dates, HBD asked per day and paid so far, votes in HP, and
-        whether it is above the return proposal, which it must be to be paid. status: "active"
+        whether it is above the return proposal, which it must be to be paid (not for expired ones:
+        what those were paid says it). status: "active"
         (default), "inactive" (not started), "expired" or "all"; creator: one account's proposals;
         proposal_id: that proposal alone. limit 1-20 (default 10). `post` is the id get_posts takes
         for the proposal's text.
@@ -1096,7 +1095,8 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
 
         report: "active_accounts" (accounts that signed an operation, and operations), "votes" (up and
         down, on posts and comments), "posts" (posts and comments created, and their authors) or "hbd"
-        (HBD and HIVE supply, HBD savings interest rate). since/until: dates like 2026-09-30 (UTC, until
+        (HBD and HIVE supply, HBD savings interest rate, and HBD's debt ratio now with the chain's
+        limits: use it for how safe or healthy HBD is). since/until: dates like 2026-09-30 (UTC, until
         included); default the last 7 days. granularity: "day", "week" (from Monday) or "month"; chosen
         from the range when left out; at most 40 periods. A period marked partial is not over yet.
         """
@@ -1113,8 +1113,8 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
 
     @mcp.tool(annotations=READ_ONLY)
     async def node_status() -> CallToolResult:
-        """How current this node's data is: hivemind's head block and how far HiveSense and
-        haf_stats are behind it, with each source's version. Use it when results look stale.
+        """How current this node's data is: hivemind's head block and how far HiveSense,
+        haf_block_explorer and haf_stats are behind it, with each source's version. Use it when results look stale.
         """
 
         def as_dict(value: Any) -> dict[str, Any]:
@@ -1148,6 +1148,8 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
         calls = [probe("hivemind", hivemind_head())]
         if up.hivesense_enabled:
             calls.append(probe("hivesense", rest_status(settings.hivesense_url)))
+        if settings.hafbe_url:
+            calls.append(probe("haf_block_explorer", rest_status(settings.hafbe_url)))
         if settings.haf_stats_url:
             calls.append(probe("haf_stats", rest_status(settings.haf_stats_url)))
         sources = dict(await asyncio.gather(*calls))

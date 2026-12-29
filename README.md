@@ -24,10 +24,10 @@ Status: Phase 0a (the pilot): thirteen tools.
 | `communities(query=None, community=None, limit=10, nsfw=False)` | Communities whose title or about has every word of `query` (whole words), in hivemind's rank order, or the top ones; with `community` (`hive-NNNNNN`), that one, NSFW or not, with its description, rules and team |
 | `similar_posts(author, permlink, limit=10, nsfw=False, sort="relevance")` | Posts similar in meaning to a post (HiveSense; root posts only); `sort="recent"`: newest first |
 | `search_posts(query, limit=10, community=None, min_payout=None, nsfw=False, sort="relevance", since=None, until=None)` | Semantic search (HiveSense; root posts only; query up to 300 characters); re-ranked, see [Search ranking](#search-ranking) |
-| `witnesses(witness=None, limit=10)` | The witness ranking by votes, or one witness: votes in HP, voters, version, price feed, missed blocks, how its votes changed today and over 7 days by cause, and its latest votes |
-| `proposals(status="active", proposal_id=None, creator=None, limit=10)` | Funding proposals, most voted first: HBD asked per day and paid so far, votes in HP, and whether each is above the return proposal |
-| `network_stats(report, since=None, until=None, granularity=None)` | `active_accounts`, `votes`, `posts` or `hbd` over time, per `day`, `week` or `month`; see [Reports](#reports) |
-| `node_status()` | hivemind's head block, how far HiveSense and haf_stats are behind it, and their versions |
+| `witnesses(witness=None, limit=10)` | The witness ranking by votes, or one witness: votes in HP, voters, version, price feed, missed blocks, rank and votes against 7 days ago; for one witness also why its votes changed today and over 7 days, by cause |
+| `proposals(status="active", proposal_id=None, creator=None, limit=10)` | Funding proposals, most voted first: HBD asked per day and paid so far, votes in HP, and whether each that has not expired is above the return proposal |
+| `network_stats(report, since=None, until=None, granularity=None)` | `active_accounts`, `votes`, `posts` or `hbd` (with its debt ratio now) over time, per `day`, `week` or `month`; see [Reports](#reports) |
+| `node_status()` | hivemind's head block, how far HiveSense, haf_block_explorer and haf_stats are behind it, and their versions |
 
 Thread replies come depth-first with `parent` and `level`. Replies hivemind grays or hides
 (community mutes, downvotes below visibility, and the node's observer mute list if
@@ -54,9 +54,16 @@ Errors come back as tool results, `{"error": {"code", "message"}}` with `isError
 become HP at today's rate), each period's first and last day, `partial: true` on a period that is not
 over, and a `total` only of what can be added up (unique accounts cannot). `as_of` is the time of the
 last block the report covers, and `link` opens the raw report on `HAF_AI_PUBLIC_URL` (none without
-it). A range holds at most 40 periods, and an answer is kept for 5 minutes. haf_block_explorer records
-a removed vote and an expired one alike, so `latest_votes` cannot tell them apart; the changes by cause
-can. An older haf_block_explorer without the changes by cause leaves them out.
+it). A range holds at most 40 periods, and an answer is kept for 5 minutes. An older
+haf_block_explorer without the vote changes by cause leaves them out.
+
+What would mislead is left out or explained in the result's `note`:
+
+- An expired proposal has no `above_return_proposal`: the node knows only the stake its voters have
+  today. `paid_so_far_hbd` says whether it was funded.
+- The return proposal shows no amounts: what it is paid goes back to the fund.
+- `hbd` gives `debt_now`, computed from hived's answers by the chain's own rule, which leaves out the
+  treasury's HBD (haf_block_explorer's `debt_ratio_gross_pct` counts it). Without hived it is null.
 
 **Search ranking.** HiveSense returns the closest texts in order, with no score, and its archive
 is mostly 2016-2019 posts. `search_posts` and `similar_posts` re-rank what it returns
@@ -155,7 +162,7 @@ Unset and empty both mean the default. An upstream is switched off with `off`.
 | `HAF_AI_HIVESENSE_URL` | `{node}/hivesense-api` (`off`: no HiveSense; `get_posts` falls back to hivemind) |
 | `HAF_AI_HAF_STATS_URL` | `{node}/haf-stats-api` (`off`: left out of `node_status`, and `network_stats` has only `hbd`) |
 | `HAF_AI_HAFBE_URL` | `{node}/hafbe-api` (`off`: no witnesses, proposals or HBD report) |
-| `HAF_AI_HIVED_URL` | the node URL (hived's JSON-RPC, for the HP value of VESTS; `off`: no witnesses or proposals) |
+| `HAF_AI_HIVED_URL` | the node URL (hived's JSON-RPC, for the HP value of VESTS and HBD's debt ratio; `off`: no witnesses, proposals or debt ratio) |
 | `HAF_AI_FRONTEND_URL` | `https://hive.blog` (links and citations) |
 | `HAF_AI_OBSERVER` | empty (the account whose mute lists filter results) |
 | `HAF_AI_TIMEOUT_S` / `HAF_AI_SEARCH_TIMEOUT_S` | `15` / `15` |

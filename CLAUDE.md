@@ -73,7 +73,8 @@ other HAF apps; an upstream is switched off with the value `off`. See README.md 
   `untrusted: true`, never in tool descriptions, the server instructions or error messages.
   `tests/test_injection.py` holds this; extend it when a new tool returns post text.
 - **A report must be safe to quote as it stands:** the unit in the field name, `as_of`, `partial` on a
-  period that is not over, a `total` only of additive columns. The raw APIs give none of that.
+  period that is not over, a `total` only of additive columns. The raw APIs give none of that. Leave out a figure that
+  misleads without its context (README: Reports). Ask Hive knows a report by its `report` and `title`.
 - **Budgets:** results are trimmed to about 32,000 serialised characters; list tools return
   at most 20 snippets.
 - **Upstream ids are checked too.** A post goes into a result only if `snippets.is_usable` holds:

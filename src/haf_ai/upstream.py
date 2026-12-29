@@ -185,23 +185,24 @@ class Upstreams:
             raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"{app} is not configured")
         status, data = await self._request(app, "GET", f"{root}{path}", params=params)
         if status != 200:
-            message = _message(data) if isinstance(data, dict) else ""
-            if "does not exist" in message:
-                raise HafAiError(ErrorCode.NOT_FOUND, message)
+            data = data if isinstance(data, dict) else {}
+            message = _message(data)
+            # P0001: the app's own refusal. PostgreSQL's (a missing function or table) is the node's side.
+            if data.get("code") == "P0001" and "does not exist" in message:
+                raise HafAiError(ErrorCode.NOT_FOUND, f"{app}: not found")
             if status == 400:
                 raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"{app} refused the request: {message}")
             raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"{app} on this node does not serve this report")
         return data
 
-    async def hived_globals(self) -> dict[str, Any]:
-        """The chain's dynamic global properties."""
+    async def hived(self, method: str, params: list[Any]) -> Any:
+        """The result of one of hived's condenser_api calls."""
         if not self.settings.hived_url:
             raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "hived is not configured")
-        method = "condenser_api.get_dynamic_global_properties"
-        body = {"jsonrpc": "2.0", "method": method, "params": [], "id": next(_ids)}
+        body = {"jsonrpc": "2.0", "method": f"condenser_api.{method}", "params": params, "id": next(_ids)}
         _, data = await self._request("hived", "POST", self.settings.hived_url, json=body)
         result = data.get("result") if isinstance(data, dict) else None
-        if not isinstance(result, dict):
+        if not (result and isinstance(result, (dict, list))):
             raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, "hived returned an unexpected shape")
         return result
 

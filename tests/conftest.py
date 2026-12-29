@@ -98,15 +98,18 @@ class FakeNode:
             "/hivesense-api/version": load("hivesense_version.json"),
             "/haf-stats-api/sync-status": load("haf_stats_sync_status.json"),
             "/haf-stats-api/version": load("haf_stats_version.json"),
+            "/hafbe-api/version": "6fe98b7265535657bbb114ec146868f029d744cc",
         }
         self.haf_stats_down = False
         self.hafbe_down = False
         self.hived_globals = load("hived_globals.json")
+        self.hived_treasury = load("hived_treasury.json")
+        self.hived_feed = load("hived_feed.json")
+        self.hafbe_delay_s = 0.0
         self.reports = {
             "/hafbe-api/sync-status": load("report_hafbe_sync.json"),
             "/hafbe-api/witnesses": load("report_witnesses.json"),
             "/hafbe-api/witnesses/gtg": load("report_witness.json"),
-            "/hafbe-api/witnesses/gtg/votes/history": load("report_witness_votes.json"),
             "/hafbe-api/proposals": load("report_proposals.json"),
             "/hafbe-api/hbd/status": load("report_hbd.json"),
             "/haf-stats-api/network/daily-active-users": load("report_active.json"),
@@ -114,6 +117,7 @@ class FakeNode:
             "/haf-stats-api/network/content-volume": load("report_posts.json"),
         }
         self.return_proposal = load("report_return_proposal.json")
+        self.witness_error = (400, load("report_witness_missing.json"))
         self.report_params: dict[str, dict[str, str]] = {}
         # HiveSense search: answer with this HTTP status and PostgREST error message instead.
         self.search_error: tuple[int, str] | None = None
@@ -167,6 +171,10 @@ class FakeNode:
             method = method[: -len("_v2")]
         if method == "condenser_api.get_dynamic_global_properties":
             return httpx.Response(200, json=self.hived_globals)
+        if method == "condenser_api.get_accounts" and params == [["hive.fund"]]:
+            return httpx.Response(200, json=self.hived_treasury)
+        if method == "condenser_api.get_feed_history":
+            return httpx.Response(200, json=self.hived_feed)
         if method == "hive.db_head_state":
             return httpx.Response(200, json=self.head_state)
         if method == "bridge.get_ranked_posts":
@@ -210,6 +218,8 @@ class FakeNode:
             return httpx.Response(503, text="down")
         if path.startswith("/hafbe-api") and self.hafbe_down:
             return httpx.Response(503, text="down")
+        if path.startswith("/hafbe-api") and self.hafbe_delay_s:
+            await asyncio.sleep(self.hafbe_delay_s)
         if path in self.status:
             return httpx.Response(200, json=self.status[path])
         if path in self.reports:
@@ -224,7 +234,7 @@ class FakeNode:
             return httpx.Response(200, json=answer[::-1] if asked.get("direction") == "asc" and isinstance(answer, list)
                                   else answer)
         if path.startswith("/hafbe-api/witnesses/"):
-            return httpx.Response(400, json=load("report_witness_missing.json"))
+            return httpx.Response(self.witness_error[0], json=self.witness_error[1])
         if path == "/hivesense-api/posts/search":
             self.search_queries.append(request.url.params.get("q", ""))
             self.raw_search_params.append(dict(request.url.params))
