@@ -9,7 +9,7 @@ daily click counts (below).
 It runs as a haf_api_node module (`deploy/haf_api_node/`), so any node operator can offer it at
 `https://<node>/haf-ai-api/mcp`.
 
-Status: Phase 0a (the pilot): thirteen tools.
+Status: Phase 0a (the pilot): fourteen tools.
 
 ## Tools
 
@@ -27,6 +27,7 @@ Status: Phase 0a (the pilot): thirteen tools.
 | `witnesses(witness=None, limit=10)` | The witness ranking by votes, or one witness: votes in HP, voters, version, price feed, missed blocks, rank and votes against 7 days ago; for one witness also why its votes changed today and over 7 days, by cause |
 | `proposals(status="active", proposal_id=None, creator=None, limit=10)` | Funding proposals, most voted first: HBD asked per day and paid so far, votes in HP, and whether each that has not expired is above the return proposal |
 | `network_stats(report, since=None, until=None, granularity=None)` | `active_accounts`, `votes`, `posts` or `hbd` (with its debt ratio now) over time, per `day`, `week` or `month`; see [Reports](#reports) |
+| `expired_votes(since=None, until=None, proxies_only=False, limit=10)` | Accounts whose governance votes or proxy expired (a year without governance activity), largest stake first; at most 40 days |
 | `node_status()` | hivemind's head block, how far HiveSense, haf_block_explorer and haf_stats are behind it, and their versions |
 
 Thread replies come depth-first with `parent` and `level`. Replies hivemind grays or hides
@@ -49,7 +50,7 @@ Errors come back as tool results, `{"error": {"code", "message"}}` with `isError
 
 ### Reports
 
-`witnesses`, `proposals` and `network_stats` return the node's own reports
+`witnesses`, `proposals`, `network_stats` and `expired_votes` return the node's own reports
 ([reports.py](src/haf_ai/reports.py)), made plain enough to quote: units in the field names (VESTS
 become HP at today's rate), each period's first and last day, `partial: true` on a period that is not
 over, and a `total` only of what can be added up (unique accounts cannot). `as_of` is the time of the
@@ -64,6 +65,9 @@ What would mislead is left out or explained in the result's `note`:
 - The return proposal shows no amounts: what it is paid goes back to the fund.
 - `hbd` gives `debt_now`, computed from hived's answers by the chain's own rule, which leaves out the
   treasury's HBD (haf_block_explorer's `debt_ratio_gross_pct` counts it). Without hived it is null.
+- `expired_votes` tells an expired proxy from one its account removed or changed: only an expiry has an
+  `expired_account_notification` for the same account in the same block. It finds the blocks with
+  haf_block_explorer's block search, reads their operations from HAfAH and the stakes from hived.
 
 **Search ranking.** HiveSense returns the closest texts in order, with no score, and its archive
 is mostly 2016-2019 posts. `search_posts` and `similar_posts` re-rank what it returns
@@ -162,7 +166,8 @@ Unset and empty both mean the default. An upstream is switched off with `off`.
 | `HAF_AI_HIVESENSE_URL` | `{node}/hivesense-api` (`off`: no HiveSense; `get_posts` falls back to hivemind) |
 | `HAF_AI_HAF_STATS_URL` | `{node}/haf-stats-api` (`off`: left out of `node_status`, and `network_stats` has only `hbd`) |
 | `HAF_AI_HAFBE_URL` | `{node}/hafbe-api` (`off`: no witnesses, proposals or HBD report) |
-| `HAF_AI_HIVED_URL` | the node URL (hived's JSON-RPC, for the HP value of VESTS and HBD's debt ratio; `off`: no witnesses, proposals or debt ratio) |
+| `HAF_AI_HIVED_URL` | the node URL (hived's JSON-RPC, for the HP value of VESTS and HBD's debt ratio; `off`: no witnesses, proposals, expired votes or debt ratio) |
+| `HAF_AI_HAFAH_URL` | `{node}/hafah-api` (`off`: no expired votes) |
 | `HAF_AI_FRONTEND_URL` | `https://hive.blog` (links and citations) |
 | `HAF_AI_OBSERVER` | empty (the account whose mute lists filter results) |
 | `HAF_AI_TIMEOUT_S` / `HAF_AI_SEARCH_TIMEOUT_S` | `15` / `15` |

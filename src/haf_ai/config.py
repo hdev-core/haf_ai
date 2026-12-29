@@ -98,6 +98,8 @@ class Settings:
     # for the HP value of VESTS. "" (`off`) for either: the reports that need it are unavailable.
     hafbe_url: str = ""
     hived_url: str = ""
+    # HAfAH's REST root, read for the operations of expired votes; "" (`off`): expired_votes is unavailable.
+    hafah_url: str = ""
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -133,4 +135,5 @@ class Settings:
             ),
             hafbe_url=_url("HAFBE_URL", f"{node}/hafbe-api"),
             hived_url=_url("HIVED_URL", node),
+            hafah_url=_url("HAFAH_URL", f"{node}/hafah-api"),
         )

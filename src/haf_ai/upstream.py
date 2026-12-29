@@ -179,8 +179,11 @@ class Upstreams:
         return data
 
     async def report(self, app: str, path: str, params: dict[str, Any]) -> Any:
-        """A GET of a report of haf_block_explorer ("hafbe-api") or haf_stats ("haf-stats-api")."""
-        root = self.settings.hafbe_url if app == "hafbe-api" else self.settings.haf_stats_url
+        """A GET of a report of haf_block_explorer ("hafbe-api"), haf_stats ("haf-stats-api") or HAfAH ("hafah-api")."""
+        settings = self.settings
+        root = {
+            "hafbe-api": settings.hafbe_url, "haf-stats-api": settings.haf_stats_url, "hafah-api": settings.hafah_url,
+        }[app]
         if not root:
             raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"{app} is not configured")
         status, data = await self._request(app, "GET", f"{root}{path}", params=params)

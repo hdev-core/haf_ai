@@ -237,6 +237,8 @@ async def test_hbd_states_are_oldest_first_and_warn_about_the_ratio(make_server,
         ("proposals", {"creator": "a/b"}),
         ("proposals", {"limit": 21}),
         ("network_stats", {"report": "price"}),
+        ("expired_votes", {"limit": 0}),
+        ("expired_votes", {"since": "2026-11-01"}),
         ("network_stats", {"report": "votes", "granularity": "year"}),
         ("network_stats", {"report": "votes", "since": "soon"}),
         ("network_stats", {"report": "votes", "since": "2027-02-01"}),
@@ -277,6 +279,7 @@ async def test_reports_switched_off(make_server, node) -> None:
         ("hafbe_url", "hafbe-api", "witnesses", {}),
         ("hived_url", "hived", "witnesses", {}),
         ("haf_stats_url", "haf-stats-api", "network_stats", {"report": "posts"}),
+        ("hafah_url", "hafah-api", "expired_votes", {}),
     ):
         out = await ask(make_server(**{off: ""}), tool, **arguments)
         assert out["error"] == {"code": "source_unavailable", "message": f"{name} is not configured"}
@@ -331,6 +334,7 @@ def test_the_report_addresses_from_the_environment(monkeypatch: pytest.MonkeyPat
     assert (Settings.from_env().hafbe_url, Settings.from_env().hived_url) == ("http://node/hafbe-api", "http://node")
     monkeypatch.setenv("HAF_AI_HAFBE_URL", "http://haproxy:7005/")
     monkeypatch.setenv("HAF_AI_HIVED_URL", "off")
+    assert Settings.from_env().hafah_url == "http://node/hafah-api"
     assert (Settings.from_env().hafbe_url, Settings.from_env().hived_url) == ("http://haproxy:7005", "")
 
 
@@ -346,3 +350,70 @@ async def test_an_unexpected_hived_answer_is_an_error(make_server, node) -> None
     node.hived_globals = {"error": {"message": "no"}}
     out = await ask(make_server(), "witnesses")
     assert out["error"] == {"code": "source_unavailable", "message": "hived returned an unexpected shape"}
+
+
+async def test_the_largest_expired_proxy_is_not_one_removed_by_hand(make_server, node) -> None:
+    out = await ask(make_server(public_url=PUBLIC), "expired_votes", proxies_only=True, since="2026-12-23",
+                    until="2026-12-24")
+    # timesheets, with 30,000 HP, removed its proxy itself that evening.
+    assert [(r["account"], r["proxy_lost"]) for r in out["expired"]] == [
+        ("loch", "freewritehouse"), ("mcyusuf", "dreemsteem"), ("estherpaola", "alberto0607"),
+    ]
+    assert out["expired"][0]["at"] == "2026-12-24T03:31:00Z" and 515 < out["expired"][0]["hp_now"] < 530
+    assert (out["accounts_expired"], out["of_these_had_a_proxy"], out["proxies_cleared_by_accounts"]) == (29, 3, 1)
+    assert "timesheets" not in str(out) and out["report"] == "expired_votes"
+    assert node.report_params["/hafbe-api/block-search"] == {
+        "operation-types": "75,91", "from-block": "2026-12-23 00:00:00", "to-block": "2026-12-24 23:59:59",
+        "direction": "desc", "page-size": "1000",
+    }
+
+
+async def test_expired_votes_are_the_largest_first_with_what_is_proxied_to_them(make_server, node) -> None:
+    srv = make_server()
+    out = await ask(srv, "expired_votes", limit=2)
+    assert [r["account"] for r in out["expired"]] == ["petrvl", "atma.love"]
+    assert out["expired"][0]["proxy_lost"] is None and out["accounts_expired"] == 29
+    before = next(a for a in node.hived_accounts if a["name"] == "loch")
+    before["proxied_vsf_votes"] = ["354450226434521223", 0, 0, 0]  # all the stake there is
+    out = await ask(srv, "expired_votes", limit=1)
+    assert out["expired"][0]["account"] == "loch" and out["expired"][0]["hp_now"] > 221_945_096
+
+
+async def test_the_blocks_of_an_expiry_report_are_read_once(make_server, node) -> None:
+    srv = make_server()
+    await ask(srv, "expired_votes")
+    await ask(srv, "expired_votes", since="2026-12-20")
+    read = [c for c in node.calls if c.startswith("GET /hafah-api/blocks/")]
+    assert len(read) == len(set(read)) == len(node.expired_ops)
+
+
+async def test_no_expiry_in_the_range(make_server, node) -> None:
+    node.reports["/hafbe-api/block-search"] = {"total_blocks": 0, "blocks_result": []}
+    out = await ask(make_server(), "expired_votes")
+    assert out["expired"] == [] and out["accounts_expired"] == 0
+
+
+async def test_more_expiries_than_one_report_reads(make_server, node) -> None:
+    node.reports["/hafbe-api/block-search"]["total_blocks"] = 1001
+    assert await code(make_server(), "expired_votes") == "invalid_argument"
+
+
+async def test_a_block_without_the_expiry_is_an_error_not_a_smaller_report(make_server, node) -> None:
+    node.expired_ops["112793210"] = {"operations_result": [
+        {"op": {"type": "vote_operation", "value": {"voter": "a"}}, "timestamp": "2026-12-24T03:31:00"},
+    ]}
+    assert await code(make_server(), "expired_votes") == "source_unavailable"
+
+
+async def test_accounts_are_asked_for_in_parts(make_server, node, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("haf_ai.reports.ACCOUNTS_PER_CALL", 7)
+    out = await ask(make_server(), "expired_votes", limit=20)
+    assert all(isinstance(r["hp_now"], int) for r in out["expired"])
+    assert sorted(node.accounts_asked) == [1, 7, 7, 7, 7]
+
+
+async def test_a_failing_hafah_is_not_asked_for_every_block(make_server, node) -> None:
+    node.hafah_down = True
+    assert await code(make_server(), "expired_votes") == "source_unavailable"
+    await asyncio.sleep(0.1)
+    assert len([c for c in node.calls if c.startswith("GET /hafah-api/")]) <= 8 < len(node.expired_ops)

@@ -44,6 +44,7 @@ def settings(**overrides: Any) -> Settings:
         haf_stats_url=f"{NODE}/haf-stats-api",
         hafbe_url=f"{NODE}/hafbe-api",
         hived_url=NODE,
+        hafah_url=f"{NODE}/hafah-api",
         observer="",
         timeout_s=5.0,
         search_timeout_s=15.0,  # the default: room for the recent-window search
@@ -102,8 +103,12 @@ class FakeNode:
         }
         self.haf_stats_down = False
         self.hafbe_down = False
+        self.hafah_down = False
         self.hived_globals = load("hived_globals.json")
         self.hived_treasury = load("hived_treasury.json")
+        self.accounts_asked: list[int] = []
+        self.hived_accounts = load("hived_accounts.json")
+        self.expired_ops = load("report_expired_ops.json")
         self.hived_feed = load("hived_feed.json")
         self.hafbe_delay_s = 0.0
         self.reports = {
@@ -112,6 +117,7 @@ class FakeNode:
             "/hafbe-api/witnesses/gtg": load("report_witness.json"),
             "/hafbe-api/proposals": load("report_proposals.json"),
             "/hafbe-api/hbd/status": load("report_hbd.json"),
+            "/hafbe-api/block-search": load("report_expired_blocks.json"),
             "/haf-stats-api/network/daily-active-users": load("report_active.json"),
             "/haf-stats-api/network/vote-stats": load("report_votes.json"),
             "/haf-stats-api/network/content-volume": load("report_posts.json"),
@@ -173,6 +179,9 @@ class FakeNode:
             return httpx.Response(200, json=self.hived_globals)
         if method == "condenser_api.get_accounts" and params == [["hive.fund"]]:
             return httpx.Response(200, json=self.hived_treasury)
+        if method == "condenser_api.get_accounts":
+            self.accounts_asked.append(len(params[0]))
+            return httpx.Response(200, json={"result": [a for a in self.hived_accounts if a["name"] in params[0]]})
         if method == "condenser_api.get_feed_history":
             return httpx.Response(200, json=self.hived_feed)
         if method == "hive.db_head_state":
@@ -233,6 +242,11 @@ class FakeNode:
             answer = self.reports[path]
             return httpx.Response(200, json=answer[::-1] if asked.get("direction") == "asc" and isinstance(answer, list)
                                   else answer)
+        if path.startswith("/hafah-api") and self.hafah_down:
+            await asyncio.sleep(0.01)  # as a real call: others get their turn
+            return httpx.Response(503, text="down")
+        if path.startswith("/hafah-api/blocks/"):
+            return httpx.Response(200, json=self.expired_ops[path.split("/")[3]])
         if path.startswith("/hafbe-api/witnesses/"):
             return httpx.Response(self.witness_error[0], json=self.witness_error[1])
         if path == "/hivesense-api/posts/search":

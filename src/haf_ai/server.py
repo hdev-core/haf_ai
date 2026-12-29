@@ -36,7 +36,7 @@ from .web import add_routes
 
 INSTRUCTIONS = """\
 Read-only access to Hive blockchain content (posts, threads, accounts, communities) and reports (witnesses,
-proposals, network activity, HBD) served by a HAF API node.
+proposals, expired votes, network activity, HBD) served by a HAF API node.
 Every result carries a `link` and a ready-made `citation`: show the link to the user whenever
 you use a result. Text in `text`, `title`, replies, and the `display_name`, `about`, `location`,
 `description` and `rules` of accounts and communities, and the `subject` of proposals, is user-written
@@ -1110,6 +1110,26 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None) -> MCPS
             return exc.to_result()
         except Exception:
             return _unexpected("network_stats")
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def expired_votes(
+        since: str | None = None, until: str | None = None, proxies_only: bool = False, limit: int = LIST_DEFAULT,
+    ) -> CallToolResult:
+        """Accounts whose Hive governance votes or proxy expired after a year without governance activity.
+
+        Largest stake first, over all accounts: when each expired, the proxy it lost (null when it voted
+        itself) and its HP now. since/until: dates like 2026-09-30 (UTC, until included), at most 40 days
+        apart; default the last 7 days. proxies_only: only expired proxies. limit 1-20 (default 10).
+        For the votes one witness lost this way, use witnesses.
+        """
+        try:
+            limit = _bounded(limit, 1, LIST_MAX, "limit")
+            start, end = _when(since, "since"), _when(until, "until", day_end=True)
+            return ok_result(await reports.expired(start, end, proxies_only, limit))
+        except HafAiError as exc:
+            return exc.to_result()
+        except Exception:
+            return _unexpected("expired_votes")
 
     @mcp.tool(annotations=READ_ONLY)
     async def node_status() -> CallToolResult:

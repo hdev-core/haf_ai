@@ -74,6 +74,7 @@ MAX_PENDING = 10_000
 TOOLS = frozenset(
     {
         "communities",
+        "expired_votes",
         "get_account",
         "get_account_posts",
         "get_discussion",

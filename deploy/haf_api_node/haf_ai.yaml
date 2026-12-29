@@ -48,6 +48,8 @@ services:
       # and HBD's debt ratio.
       HAF_AI_HAFBE_URL: ${HAF_AI_HAFBE_URL:-http://haproxy:7005}
       HAF_AI_HIVED_URL: ${HAF_AI_HIVED_URL:-http://haproxy:7008}
+      # HAfAH: which accounts' votes and proxies expired (expired_votes).
+      HAF_AI_HAFAH_URL: ${HAF_AI_HAFAH_URL:-http://haproxy:7003}
       # haf_stats is its own profile: with it on, set http://haproxy:7016 for network_stats and node_status.
       HAF_AI_HAF_STATS_URL: ${HAF_AI_HAF_STATS_URL:-off}
       HAF_AI_FRONTEND_URL: ${HAF_AI_FRONTEND_URL:-https://hive.blog}
