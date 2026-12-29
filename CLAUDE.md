@@ -6,7 +6,7 @@ Guidance for working on HAF AI.
 
 HAF AI is a read-only MCP server (https://modelcontextprotocol.io) that gives AI assistants citable
 access to Hive content through the APIs a HAF API node already serves: hivemind (`bridge.*`
-JSON-RPC), HiveSense (semantic search, REST), haf_block_explorer and haf_stats (reports). It holds no keys, signs
+JSON-RPC), HiveSense (semantic search, REST), haf_block_explorer, haf_stats and HAfAH (reports). It holds no keys, signs
 nothing, calls no LLM and keeps no database. It ships as a haf_api_node module (`haf_ai.yaml`), one
 stateless container like drone.
 
@@ -25,7 +25,7 @@ The plan, with phases, tools, budgets and the safety model, is kept outside this
 ```
 src/haf_ai/
   __main__.py   entry point: stdio, or --http (Streamable HTTP at /mcp)
-  server.py     the MCP server and its thirteen tools
+  server.py     the MCP server and its fourteen tools
   upstream.py   hivemind / HiveSense / status calls; every failure mapped to a typed error
   controls.py   search load controls: TTL cache, circuit breaker, in-flight budget, SearchRunner
   web.py        HTTP mode: /health, /version, body cap, per-client rate limit, Host/Origin allow-lists

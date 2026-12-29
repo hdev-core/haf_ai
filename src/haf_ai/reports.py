@@ -1,4 +1,4 @@
-"""The node's own reports (haf_block_explorer and haf_stats) as small results an assistant can quote.
+"""The node's own reports (haf_block_explorer, haf_stats and HAfAH) as small results an assistant can quote.
 
 The APIs answer in raw chain units and with a newest period that is still running. A model quotes
 what it reads, so everything is made plain here: votes in HP, amounts in HBD or HIVE, the unit in the
@@ -28,9 +28,14 @@ CACHE_TTL_S = 300.0
 CACHE_ENTRIES = 200
 IN_FLIGHT = 4  # per upstream: one that hangs must not hold up the reports of the others
 ROWS_MAX = 40
+# An expiry report reads the operations of each block that has one: about 25 a day, 5 ms each.
+EXPIRY_BLOCKS_MAX = 1000
+BLOCK_TTL_S = 86_400.0  # a block's operations do not change
+ACCOUNTS_PER_CALL = 200
 SUBJECT_CHARS = 200
 
 CHAIN_START = date(2016, 3, 24)
+APPS = ("hafbe-api", "haf-stats-api", "hafah-api", "hived")
 PROPOSAL_STATUSES = ("active", "inactive", "expired", "all")
 GRANULARITIES = ("day", "week", "month")
 # Periods shown when the caller gives no start, and the longest range `granularity` is left at.
@@ -79,6 +84,8 @@ NETWORK_REPORTS = (*NETWORK, "hbd")
 _HBD_GRANULARITY = {"day": "daily", "week": "weekly", "month": "monthly"}
 
 
+_EXPIRED, _PROXY_CLEARED = "expired_account_notification_operation", "proxy_cleared_operation"
+_EXPIRY_OPS = "75,91"  # the same two, by number
 _MISSED = "missed_blocks_ever counts since the witness began, so a long-serving one has more."
 
 
@@ -126,7 +133,8 @@ class Reports:
         self._up = up
         self._now = clock
         self._cache = TTLCache(CACHE_TTL_S, CACHE_ENTRIES)
-        self._in_flight = {app: asyncio.Semaphore(IN_FLIGHT) for app in ("hafbe-api", "haf-stats-api", "hived")}
+        self._in_flight = {app: asyncio.Semaphore(IN_FLIGHT) for app in APPS}
+        self._blocks = TTLCache(BLOCK_TTL_S, 5 * EXPIRY_BLOCKS_MAX)
 
     async def _cached(self, app: str, key: Any, fetch: Callable[[], Any]) -> Any:
         value = self._cache.get(key)
@@ -272,6 +280,86 @@ class Reports:
                 "untrusted": True,
             },
         )
+
+    async def _expiries(self, block: int) -> list[dict[str, Any]]:
+        """The votes that expired in a block, and the proxies cleared there (operations 75 and 91)."""
+        found: list[dict[str, Any]] | None = self._blocks.get(block)
+        if found is None:
+            async with self._in_flight["hafah-api"]:
+                data = await self._up.report(
+                    "hafah-api", f"/blocks/{block}/operations", {"operation-types": _EXPIRY_OPS, "page-size": 1000}
+                )
+            # By name: the numbers of virtual operations move when the chain gets a new operation.
+            found = [
+                {"type": op["op"]["type"], "at": op["timestamp"], **op["op"]["value"]}
+                for op in data["operations_result"] if op["op"]["type"] in (_EXPIRED, _PROXY_CLEARED)
+            ]
+            if not found:  # HAfAH behind haf_block_explorer, or renumbered operations
+                raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"hafah-api has no expiry in block {block}")
+            self._blocks.put(block, found)
+        return found
+
+    async def expired(
+        self, since: datetime | None, until: datetime | None, proxies_only: bool, limit: int
+    ) -> dict[str, Any]:
+        path = "/block-search"
+        first, last, _ = _range(since, until, "day", self._now())
+        params = {
+            "operation-types": _EXPIRY_OPS, "from-block": f"{first} 00:00:00", "to-block": f"{last} 23:59:59",
+            "direction": "desc", "page-size": EXPIRY_BLOCKS_MAX,
+        }
+        data, as_of = await self._get("hafbe-api", path, params)
+        if data["total_blocks"] > EXPIRY_BLOCKS_MAX:
+            raise HafAiError(ErrorCode.INVALID_ARGUMENT, "too many expired votes in this range: use a shorter one")
+        try:
+            # Not gather: with HAfAH down, the first failure must stop the hundreds of reads behind it.
+            async with asyncio.TaskGroup() as group:
+                blocks = [group.create_task(self._expiries(b["block_num"])) for b in data["blocks_result"]]
+        except ExceptionGroup as failed:
+            raise failed.exceptions[0] from None
+        expired, by_hand = [], 0
+        for ops in (block.result() for block in blocks):
+            proxies = {op["account"]: op["proxy"] for op in ops if op["type"] == _PROXY_CLEARED}
+            lapsed = [op for op in ops if op["type"] == _EXPIRED]
+            by_hand += len(proxies.keys() - {op["account"] for op in lapsed})
+            expired += [(op["account"], op["at"], proxies.get(op["account"])) for op in lapsed]
+        with_proxy = [e for e in expired if e[2]]
+        shown = with_proxy if proxies_only else expired
+        stake = await self._stake(sorted({account for account, _, _ in shown}))
+        rows = sorted(
+            ({"account": a, "at": f"{at}Z", "proxy_lost": proxy, "hp_now": stake.get(a)} for a, at, proxy in shown),
+            key=lambda row: row["hp_now"] or 0, reverse=True,
+        )
+        what = "proxies" if proxies_only else "votes and proxies"
+        return self._result(
+            "expired_votes", f"Hive governance {what} that expired, {first} to {last}", as_of,
+            "hafbe-api", path, params,
+            "Largest first. After a year without governance activity an account's votes for witnesses and proposals, or"
+            " its proxy, expire; proxy_lost is the account it had as its proxy, null when it voted itself. hp_now is"
+            " the account's stake today and what others proxy to it, not at the time of expiry. Proxies that accounts"
+            " removed or changed themselves did not expire: they are only counted, in proxies_cleared_by_accounts.",
+            {
+                "from": first.isoformat(), "to": last.isoformat(),
+                "accounts_expired": len(expired), "of_these_had_a_proxy": len(with_proxy),
+                "proxies_cleared_by_accounts": by_hand,
+                "expired": rows[:limit],
+            },
+        )
+
+    async def _stake(self, accounts: list[str]) -> dict[str, int]:
+        """What each account's vote weighs today, in HP: its own stake and what is proxied to it."""
+        async def fetch(names: list[str]) -> Any:
+            async with self._in_flight["hived"]:
+                return await self._up.hived("get_accounts", [names])
+
+        hp, *answers = await asyncio.gather(
+            self._hp(),
+            *(fetch(accounts[i:i + ACCOUNTS_PER_CALL]) for i in range(0, len(accounts), ACCOUNTS_PER_CALL)),
+        )
+        return {
+            a["name"]: hp(_amount(a["vesting_shares"]) * 1e6 + sum(int(v) for v in a["proxied_vsf_votes"]))
+            for answer in answers for a in answer
+        }
 
     async def network(
         self, report: str, since: datetime | None, until: datetime | None, granularity: str | None
