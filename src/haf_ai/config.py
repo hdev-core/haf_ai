@@ -46,7 +46,7 @@ class Settings:
     hivesense_url: str
     # The front end every post link opens on (directly, or through the citation resolver).
     frontend_url: str
-    # haf_stats REST root, read by node_status; "" (HAF_AI_HAF_STATS_URL=off) leaves it out.
+    # haf_stats REST root, read by node_status and network_stats; "" (HAF_AI_HAF_STATS_URL=off): neither.
     haf_stats_url: str
     # Account whose mute lists filter results; empty means no observer.
     observer: str
@@ -94,6 +94,10 @@ class Settings:
     metrics: bool = False
     # User-Agent substrings (any case) of requests the metrics leave out: our own probes.
     metrics_ignore_ua: tuple[str, ...] = ("haf-ai-probe",)
+    # haf_block_explorer's REST root (witnesses, proposals, HBD) and the node's hived JSON-RPC, read
+    # for the HP value of VESTS. "" (`off`) for either: the reports that need it are unavailable.
+    hafbe_url: str = ""
+    hived_url: str = ""
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -127,4 +131,6 @@ class Settings:
             metrics_ignore_ua=tuple(
                 v.strip() for v in _env("METRICS_IGNORE_UA", "haf-ai-probe").split(",") if v.strip()
             ),
+            hafbe_url=_url("HAFBE_URL", f"{node}/hafbe-api"),
+            hived_url=_url("HIVED_URL", node),
         )

@@ -35,6 +35,9 @@ TOOLS = {
     "similar_posts",
     "search_posts",
     "node_status",
+    "witnesses",
+    "proposals",
+    "network_stats",
 }
 
 

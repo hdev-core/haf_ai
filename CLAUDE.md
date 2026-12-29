@@ -6,7 +6,7 @@ Guidance for working on HAF AI.
 
 HAF AI is a read-only MCP server (https://modelcontextprotocol.io) that gives AI assistants citable
 access to Hive content through the APIs a HAF API node already serves: hivemind (`bridge.*`
-JSON-RPC), HiveSense (semantic search, REST) and haf_stats (sync status). It holds no keys, signs
+JSON-RPC), HiveSense (semantic search, REST), haf_block_explorer and haf_stats (reports). It holds no keys, signs
 nothing, calls no LLM and keeps no database. It ships as a haf_api_node module (`haf_ai.yaml`), one
 stateless container like drone.
 
@@ -25,13 +25,14 @@ The plan, with phases, tools, budgets and the safety model, is kept outside this
 ```
 src/haf_ai/
   __main__.py   entry point: stdio, or --http (Streamable HTTP at /mcp)
-  server.py     the MCP server and its ten tools
+  server.py     the MCP server and its thirteen tools
   upstream.py   hivemind / HiveSense / status calls; every failure mapped to a typed error
   controls.py   search load controls: TTL cache, circuit breaker, in-flight budget, SearchRunner
   web.py        HTTP mode: /health, /version, body cap, per-client rate limit, Host/Origin allow-lists
   ids.py        account/permlink/community/tag shapes, for arguments and upstream results alike
   snippets.py   post objects -> small untrusted snippets (no active_votes, no invisible chars)
   profiles.py   account and community objects -> small untrusted results
+  reports.py    haf_block_explorer / haf_stats reports -> plain units, partial periods marked
   threads.py    get_discussion map -> bounded, ordered thread
   urls.py       front-end links -> (author, permlink)
   errors.py     ErrorCode and the tool-result error shape
@@ -71,6 +72,9 @@ other HAF apps; an upstream is switched off with the value `off`. See README.md 
 - **Chain content is untrusted.** It appears only in per-post fields of results marked
   `untrusted: true`, never in tool descriptions, the server instructions or error messages.
   `tests/test_injection.py` holds this; extend it when a new tool returns post text.
+- **A report must be safe to quote as it stands:** the unit in the field name, `as_of`, `partial` on a
+  period that is not over, a `total` only of additive columns. The raw APIs give none of that. Leave out a figure that
+  misleads without its context (README: Reports). Ask Hive knows a report by its `report` and `title`.
 - **Budgets:** results are trimmed to about 32,000 serialised characters; list tools return
   at most 20 snippets.
 - **Upstream ids are checked too.** A post goes into a result only if `snippets.is_usable` holds:

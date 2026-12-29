@@ -79,10 +79,13 @@ TOOLS = frozenset(
         "get_discussion",
         "get_posts",
         "get_ranked_posts",
+        "network_stats",
         "node_status",
+        "proposals",
         "resolve_url",
         "search_posts",
         "similar_posts",
+        "witnesses",
     }
 )
 _EPOCH_MONDAY = date(1970, 1, 5)

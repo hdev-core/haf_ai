@@ -344,7 +344,7 @@ async def test_node_status_reports_lag_and_versions(make_server) -> None:
     assert not result.is_error
     src = out["sources"]
     assert src["hivemind"]["available"] and isinstance(src["hivemind"]["last_block"], int)
-    assert src["hivesense"]["version"] and src["haf_stats"]["version"]
+    assert src["hivesense"]["version"] and src["haf_stats"]["version"] and src["haf_block_explorer"]["version"]
     assert src["hivesense"]["blocks_behind_hivemind"] >= 0
     assert out["search_breaker"] == "closed"
     assert out["node"] is None  # the internal upstream address is never shown
@@ -361,12 +361,12 @@ async def test_node_status_shows_the_public_url_and_survives_odd_shapes(make_ser
 
 async def test_node_status_survives_a_source_being_down(make_server, node) -> None:
     node.haf_stats_down = True
-    async with Client(make_server(hivesense_url="")) as client:
+    async with Client(make_server(hivesense_url="", hafbe_url="")) as client:
         result = await client.call_tool("node_status", {})
     out = payload(result)
     assert not result.is_error
     assert out["sources"]["haf_stats"]["available"] is False
-    assert "hivesense" not in out["sources"]
+    assert "hivesense" not in out["sources"] and "haf_block_explorer" not in out["sources"]
 
 
 # --- upstream guards -----------------------------------------------------------------

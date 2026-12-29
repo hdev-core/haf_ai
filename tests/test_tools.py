@@ -16,12 +16,12 @@ def payload(result: Any) -> dict[str, Any]:
     return data
 
 
-async def test_lists_the_ten_read_only_tools(make_server) -> None:
+async def test_lists_the_read_only_tools(make_server) -> None:
     async with Client(make_server()) as client:
         tools = (await client.list_tools()).tools
     assert sorted(t.name for t in tools) == [
         "communities", "get_account", "get_account_posts", "get_discussion", "get_posts", "get_ranked_posts",
-        "node_status", "resolve_url", "search_posts", "similar_posts",
+        "network_stats", "node_status", "proposals", "resolve_url", "search_posts", "similar_posts", "witnesses",
     ]
     assert all(t.annotations and t.annotations.read_only_hint for t in tools)
 
