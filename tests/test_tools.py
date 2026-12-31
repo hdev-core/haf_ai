@@ -22,7 +22,7 @@ async def test_lists_the_read_only_tools(make_server) -> None:
     assert sorted(t.name for t in tools) == [
         "communities", "expired_votes", "get_account", "get_account_posts", "get_discussion", "get_posts",
         "get_ranked_posts", "network_stats", "node_status", "proposals", "resolve_url", "search_posts",
-        "similar_posts", "witnesses",
+        "similar_posts", "stake_moves", "witnesses",
     ]
     assert all(t.annotations and t.annotations.read_only_hint for t in tools)
 

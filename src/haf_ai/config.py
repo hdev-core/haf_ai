@@ -98,7 +98,7 @@ class Settings:
     # for the HP value of VESTS. "" (`off`) for either: the reports that need it are unavailable.
     hafbe_url: str = ""
     hived_url: str = ""
-    # HAfAH's REST root, read for the operations of expired votes; "" (`off`): expired_votes is unavailable.
+    # HAfAH's REST root, read for expired_votes and stake_moves; "" (`off`): both are unavailable.
     hafah_url: str = ""
 
     @classmethod

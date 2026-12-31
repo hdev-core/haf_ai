@@ -12,7 +12,7 @@ import asyncio
 from calendar import monthrange
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 from urllib.parse import urlencode
 
@@ -21,6 +21,7 @@ from .controls import TTLCache
 from .errors import ErrorCode, HafAiError
 from .ids import is_post_id
 from .snippets import strip_invisible
+from .stakes import DAYS, KEPT_VESTS, StakeMoves
 from .upstream import Upstreams
 
 # Reports move slowly; the same question again within this time costs the node nothing.
@@ -84,6 +85,23 @@ NETWORK_REPORTS = (*NETWORK, "hbd")
 _HBD_GRANULARITY = {"day": "daily", "week": "weekly", "month": "monthly"}
 
 
+_STAKE_MOVES = {
+    "matured": (
+        "Hive power-ups that matured",
+        "Matured: powered up 30 days before `at`, and counted in the account's votes for witnesses and proposals"
+        " only since `at`; what an account powered up within one day matures together. The HP itself is not new.",
+    ),
+    "power_up": (
+        "Hive power-ups",
+        "A power-up counts in votes for witnesses and proposals only 30 days later. powered_up_by is the account"
+        " that paid, when it is another one.",
+    ),
+    "power_down": (
+        "Hive power-downs started",
+        "hp is the whole amount asked for, which leaves in 13 weekly parts, not what has left. stopped_or_changed_at:"
+        " the account ended this power-down then, or replaced it by another, so the rest did not leave.",
+    ),
+}
 _EXPIRED, _PROXY_CLEARED = "expired_account_notification_operation", "proxy_cleared_operation"
 _EXPIRY_OPS = "75,91"  # the same two, by number
 _MISSED = "missed_blocks_ever counts since the witness began, so a long-serving one has more."
@@ -135,6 +153,7 @@ class Reports:
         self._cache = TTLCache(CACHE_TTL_S, CACHE_ENTRIES)
         self._in_flight = {app: asyncio.Semaphore(IN_FLIGHT) for app in APPS}
         self._blocks = TTLCache(BLOCK_TTL_S, 5 * EXPIRY_BLOCKS_MAX)
+        self.moves = StakeMoves(up)
 
     async def _cached(self, app: str, key: Any, fetch: Callable[[], Any]) -> Any:
         value = self._cache.get(key)
@@ -344,6 +363,50 @@ class Reports:
                 "proxies_cleared_by_accounts": by_hand,
                 "expired": rows[:limit],
             },
+        )
+
+    async def stake_moves(
+        self, kind: str, since: datetime | None, until: datetime | None, limit: int
+    ) -> dict[str, Any]:
+        oldest = self._now().date() - timedelta(days=DAYS - 1)
+        if any(end and end.date() < oldest for end in (since, until)):
+            raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"only the last {DAYS} days are kept: from {oldest}")
+        first, last, _ = _range(since, until, "day", self._now())
+        first = max(first, oldest)
+        moves, as_of = self.moves.covering(datetime.combine(first, time()))
+        hp = await self._hp()
+        found = sorted(
+            (m for m in moves if m.kind == kind and m.vests >= KEPT_VESTS and first <= m.at.date() <= last),
+            key=lambda m: m.vests, reverse=True,
+        )
+        shown = found[:limit]
+        names = sorted({m.account for m in shown})
+        accounts = {a["name"]: a for a in await self._hived("get_accounts", [names])} if names else {}
+        rows = []
+        for m in shown:
+            row: dict[str, Any] = {"account": m.account, "at": f"{m.at.isoformat()}Z", "hp": hp(m.vests)}
+            if kind == "power_up":
+                row["hive"] = m.hive
+                if m.sender != m.account:
+                    row["powered_up_by"] = m.sender
+            if kind == "power_down":
+                ended = min((n.at for n in moves if n.kind == kind and n.account == m.account and n.at > m.at),
+                            default=None)
+                row["stopped_or_changed_at"] = f"{ended.isoformat()}Z" if ended else None
+            account = accounts[m.account]
+            row["own_hp_now"] = hp(_amount(account["vesting_shares"]) * 1e6)
+            row["votes_through_proxy"] = account["proxy"] or None
+            rows.append(row)
+        what, meaning = _STAKE_MOVES[kind]
+        # No raw report lists them by size: the link opens the chain's record of the largest.
+        path = f"/blocks/{shown[0].block}/operations" if shown else "/sync-status"
+        return self._result(
+            "stake_moves", f"Largest {what}, {first} to {last}", as_of.isoformat(), "hafah-api", path, {},
+            f"Largest first; moves under {hp(KEPT_VESTS)} HP are not counted. {meaning} HP is at today's rate."
+            " votes_through_proxy is the account that votes for witnesses and proposals with this stake, null when"
+            " the owner votes itself or not at all. The link opens the block of the first one listed.",
+            {"kind": kind, "from": first.isoformat(), "to": last.isoformat(), "moves": len(found),
+             "total_hp": hp(sum(m.vests for m in found)), "largest": rows},
         )
 
     async def _stake(self, accounts: list[str]) -> dict[str, int]:

@@ -109,6 +109,9 @@ class FakeNode:
         self.accounts_asked: list[int] = []
         self.hived_accounts = load("hived_accounts.json")
         self.expired_ops = load("report_expired_ops.json")
+        # What /hafah-api/operations serves, by block; a test adds its own (test_stakes.py).
+        self.stake_ops: list[dict[str, Any]] = []
+        self.spans_asked: list[tuple[int, int]] = []
         self.hived_feed = load("hived_feed.json")
         self.hafbe_delay_s = 0.0
         self.reports = {
@@ -245,6 +248,16 @@ class FakeNode:
         if path.startswith("/hafah-api") and self.hafah_down:
             await asyncio.sleep(0.01)  # as a real call: others get their turn
             return httpx.Response(503, text="down")
+        if path == "/hafah-api/operations":
+            asked = dict(request.url.params)
+            first, last, size = int(asked["from-block"]), int(asked["to-block"]), int(asked["page-size"])
+            assert last - first < 2000, "HAfAH refuses more"
+            begin = int(asked.get("operation-begin", 0))
+            if not begin:
+                self.spans_asked.append((first, last))
+            rows = [o for o in self.stake_ops if first <= o["block"] <= last and int(o["operation_id"]) >= begin]
+            following = rows[size]["operation_id"] if len(rows) > size else "0"
+            return httpx.Response(200, json={"ops": rows[:size], "next_operation_begin": following})
         if path.startswith("/hafah-api/blocks/"):
             return httpx.Response(200, json=self.expired_ops[path.split("/")[3]])
         if path.startswith("/hafbe-api/witnesses/"):
