@@ -33,6 +33,8 @@ ROWS_MAX = 40
 EXPIRY_BLOCKS_MAX = 1000
 BLOCK_TTL_S = 86_400.0  # a block's operations do not change
 ACCOUNTS_PER_CALL = 200
+PROXY_LEVELS = 4  # hived's own: votes pass through a chain of at most so many proxies
+MATURES_AFTER = timedelta(days=30)
 SUBJECT_CHARS = 200
 
 CHAIN_START = date(2016, 3, 24)
@@ -88,18 +90,21 @@ _HBD_GRANULARITY = {"day": "daily", "week": "weekly", "month": "monthly"}
 _STAKE_MOVES = {
     "matured": (
         "Hive power-ups that matured",
-        "Matured: powered up 30 days before `at`, and counted in the account's votes for witnesses and proposals"
-        " only since `at`; what an account powered up within one day matures together. The HP itself is not new.",
+        "Matured: powered up 30 days before `at`, and counted in votes for witnesses and proposals only since `at`,"
+        " less what the account powered down since; what it powered up within one day matures together. The HP itself"
+        " is not new. witnesses_voted_now are the witnesses that this stake votes for today, by the owner or its"
+        " proxy; they may have been others at `at`.",
     ),
     "power_up": (
         "Hive power-ups",
-        "A power-up counts in votes for witnesses and proposals only 30 days later. powered_up_by is the account"
-        " that paid, when it is another one.",
+        "A power-up counts in votes for witnesses and proposals only from counts_in_votes_from, 30 days later, if"
+        " it is not powered down before. powered_up_by is the account that paid, when it is another one.",
     ),
     "power_down": (
         "Hive power-downs started",
         "hp is the whole amount asked for, which leaves in 13 weekly parts, not what has left. stopped_or_changed_at:"
-        " the account ended this power-down then, or replaced it by another, so the rest did not leave.",
+        " the account ended this power-down then, or replaced it by another, so the rest did not leave; total_hp"
+        " and running leave these out. Power-downs started before `from` may still be running and are not listed.",
     ),
 }
 _EXPIRED, _PROXY_CLEARED = "expired_account_notification_operation", "proxy_cleared_operation"
@@ -373,41 +378,64 @@ class Reports:
             raise HafAiError(ErrorCode.INVALID_ARGUMENT, f"only the last {DAYS} days are kept: from {oldest}")
         first, last, _ = _range(since, until, "day", self._now())
         first = max(first, oldest)
-        moves, as_of = self.moves.covering(datetime.combine(first, time()))
+        moves, as_of = self.moves.covering(datetime.combine(first, time()), self._now().replace(tzinfo=None))
         hp = await self._hp()
         found = sorted(
             (m for m in moves if m.kind == kind and m.vests >= KEPT_VESTS and first <= m.at.date() <= last),
             key=lambda m: m.vests, reverse=True,
         )
+        ended: dict[int, datetime] = {}  # the power-downs another one followed, and when
+        if kind == "power_down":
+            following: dict[str, datetime] = {}
+            for m in sorted((m for m in moves if m.kind == kind), key=lambda m: m.id, reverse=True):
+                if m.account in following:
+                    ended[m.id] = following[m.account]
+                following[m.account] = m.at
+        standing = [m for m in found if m.id not in ended]
         shown = found[:limit]
-        names = sorted({m.account for m in shown})
-        accounts = {a["name"]: a for a in await self._hived("get_accounts", [names])} if names else {}
+        accounts = await self._with_proxies({m.account for m in shown})
         rows = []
         for m in shown:
             row: dict[str, Any] = {"account": m.account, "at": f"{m.at.isoformat()}Z", "hp": hp(m.vests)}
             if kind == "power_up":
+                row["counts_in_votes_from"] = f"{(m.at + MATURES_AFTER).isoformat()}Z"
                 row["hive"] = m.hive
                 if m.sender != m.account:
                     row["powered_up_by"] = m.sender
             if kind == "power_down":
-                ended = min((n.at for n in moves if n.kind == kind and n.account == m.account and n.at > m.at),
-                            default=None)
-                row["stopped_or_changed_at"] = f"{ended.isoformat()}Z" if ended else None
-            account = accounts[m.account]
+                row["stopped_or_changed_at"] = f"{ended[m.id].isoformat()}Z" if m.id in ended else None
+            account = voter = accounts[m.account]
+            for _ in range(PROXY_LEVELS):
+                voter = accounts[voter["proxy"]] if voter["proxy"] else voter
             row["own_hp_now"] = hp(_amount(account["vesting_shares"]) * 1e6)
-            row["votes_through_proxy"] = account["proxy"] or None
+            row["votes_through_proxy_now"] = voter["name"] if voter is not account else None
+            if kind == "matured":
+                row["witnesses_voted_now"] = voter["witness_votes"]
             rows.append(row)
         what, meaning = _STAKE_MOVES[kind]
         # No raw report lists them by size: the link opens the chain's record of the largest.
         path = f"/blocks/{shown[0].block}/operations" if shown else "/sync-status"
         return self._result(
             "stake_moves", f"Largest {what}, {first} to {last}", as_of.isoformat(), "hafah-api", path, {},
-            f"Largest first; moves under {hp(KEPT_VESTS)} HP are not counted. {meaning} HP is at today's rate."
-            " votes_through_proxy is the account that votes for witnesses and proposals with this stake, null when"
-            " the owner votes itself or not at all. The link opens the block of the first one listed.",
-            {"kind": kind, "from": first.isoformat(), "to": last.isoformat(), "moves": len(found),
-             "total_hp": hp(sum(m.vests for m in found)), "largest": rows},
+            f"Largest first; moves under {hp(KEPT_VESTS)} HP are not counted, and only the first {limit} are listed: an"
+            f" account not listed may still have moved stake. {meaning} HP is at today's rate."
+            " votes_through_proxy_now is the account that today votes for witnesses and proposals with this stake, null"
+            " when the owner votes itself or not at all. A partial range is not over, or not read to its end: it is"
+            " complete to as_of. The link opens the block of the first one listed.",
+            {"kind": kind, "from": first.isoformat(), "to": last.isoformat(),
+             **({"partial": True} if as_of.date() <= last else {}), "moves": len(found),
+             **({"running": len(standing)} if kind == "power_down" else {}),
+             "total_hp": hp(sum(m.vests for m in standing)), "largest": rows},
         )
+
+    async def _with_proxies(self, names: set[str]) -> dict[str, Any]:
+        """These accounts from hived, and those they vote through."""
+        accounts: dict[str, Any] = {}
+        for _ in range(PROXY_LEVELS + 1):
+            if names:
+                accounts |= {a["name"]: a for a in await self._hived("get_accounts", [sorted(names)])}
+            names = {a["proxy"] for a in accounts.values() if a["proxy"]} - accounts.keys()
+        return accounts
 
     async def _stake(self, accounts: list[str]) -> dict[str, int]:
         """What each account's vote weighs today, in HP: its own stake and what is proxied to it."""

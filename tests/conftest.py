@@ -255,7 +255,11 @@ class FakeNode:
             begin = int(asked.get("operation-begin", 0))
             if not begin:
                 self.spans_asked.append((first, last))
-            rows = [o for o in self.stake_ops if first <= o["block"] <= last and int(o["operation_id"]) >= begin]
+            numbers = {"withdraw_vesting_operation": "4", "delayed_voting_operation": "70",
+                       "transfer_to_vesting_completed_operation": "77"}
+            types = asked["operation-types"].split(",")
+            rows = [o for o in self.stake_ops if first <= o["block"] <= last and int(o["operation_id"]) >= begin
+                    and numbers.get(o["op"]["type"], types[0]) in types]  # another: its number has moved
             following = rows[size]["operation_id"] if len(rows) > size else "0"
             return httpx.Response(200, json={"ops": rows[:size], "next_operation_begin": following})
         if path.startswith("/hafah-api/blocks/"):

@@ -326,7 +326,7 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None, *, coll
     @asynccontextmanager
     async def lifespan(_server: MCPServer) -> AsyncIterator[None]:
         if collect and settings.hafah_url:
-            reports.moves.start()
+            reports.moves.start(keep=True)
         try:
             yield None
         finally:
@@ -1141,13 +1141,16 @@ def build_server(settings: Settings, upstreams: Upstreams | None = None, *, coll
     async def stake_moves(
         kind: StakeMove, since: str | None = None, until: str | None = None, limit: int = LIST_DEFAULT,
     ) -> CallToolResult:
-        """The largest moves of Hive Power over all accounts, in the last 30 days, largest first.
+        """The largest moves of Hive Power over all accounts, in the last 30 days (today included), largest first.
 
         kind: "matured" (power-ups that began to count in witness and proposal votes, 30 days after they
-        were made), "power_up" (made in the range) or "power_down" (started in it, and whether since
-        stopped). Each has the account, when, HP, the account's own HP now and the proxy that votes with
-        it, which tells whose witnesses gained. since/until: dates like 2026-09-30 (UTC, until included);
-        default the last 7 days. limit 1-20 (default 10). `busy` for some minutes after the server starts.
+        were made, with the witnesses this stake votes for today), "power_up" (made in the range) or
+        "power_down" (started in it, and whether since stopped; it runs for 13 weeks, so for who is
+        powering down now set since 29 days back, and earlier ones are still not seen). Each has the
+        account, when, HP, the account's own HP now and the proxy it votes through. Only the largest are
+        listed: an account that is not may still have moved stake. since/until: dates like 2026-09-30
+        (UTC, until included); default the last 7 days. limit 1-20 (default 10). `busy` for some minutes
+        after the server starts: do not repeat the call at once.
         """
         try:
             _one_of(kind, KINDS, "kind")

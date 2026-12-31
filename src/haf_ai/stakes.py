@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -27,14 +28,16 @@ _KIND_OF = {
     "transfer_to_vesting_completed_operation": "power_up",
 }
 _OPS = "4,70,77"  # the same three, by number
-# The last days a question can reach back; a day more is kept, for the start of the first.
+# The last days a question can reach back, today included; a day more is kept, for the start of the first.
 DAYS = 30
 SPAN_BLOCKS = 2_000  # HAfAH's own limit
 PAGE_SIZE = 1_000
 BLOCKS_PER_DAY = 28_800
 PARALLEL = 2  # of these calls at once: the node's users come first
 REFRESH_S = 300.0
-RETRY_S = 60.0  # after a failure
+RETRY_S = 60.0  # after a failure; doubled up to REFRESH_S while it lasts
+IDLE_S = 1_800.0  # a collection that a question started ends when none followed for this long
+STALE_AFTER = timedelta(hours=1)
 # The newest blocks are left for the next round: HAfAH's API may be a few behind its sync status.
 TIP_BLOCKS = 10
 BLOCK_S = 3
@@ -50,20 +53,22 @@ class Move:
     account: str
     at: datetime
     block: int
+    id: int  # the operation's: tells the order within a block
     vests: int  # millionths; 0 for a power-down that was stopped
     hive: float | None = None  # what was powered up
     sender: str = ""  # who powered it up
 
 
 def _move(row: dict[str, Any]) -> Move:
-    op, at, block = row["op"], datetime.fromisoformat(row["timestamp"]), row["block"]
-    kind, value = _KIND_OF[op["type"]], op["value"]
+    op, value = row["op"], row["op"]["value"]
+    kind = _KIND_OF[op["type"]]
+    at, block, op_id = datetime.fromisoformat(row["timestamp"]), row["block"], int(row["operation_id"])
     if kind == "matured":
-        return Move(kind, value["voter"], at, block, int(value["votes"]))
+        return Move(kind, value["voter"], at, block, op_id, int(value["votes"]))
     if kind == "power_down":
-        return Move(kind, value["account"], at, block, int(value["vesting_shares"]["amount"]))
+        return Move(kind, value["account"], at, block, op_id, int(value["vesting_shares"]["amount"]))
     return Move(
-        kind, value["to_account"], at, block, int(value["vesting_shares_received"]["amount"]),
+        kind, value["to_account"], at, block, op_id, int(value["vesting_shares_received"]["amount"]),
         int(value["hive_vested"]["amount"]) / 1000, value["from_account"],
     )
 
@@ -78,9 +83,14 @@ class StakeMoves:
         self._since: datetime | None = None
         self._as_of: datetime | None = None
         self._error: HafAiError | None = None
+        self._keep = False
+        self._asked = 0.0
 
-    def start(self) -> None:
+    def start(self, *, keep: bool = False) -> None:
+        """`keep`: go on without questions, until stop()."""
+        self._keep = self._keep or keep
         if self._task is None or self._task.done():
+            self._as_of = None  # what is kept may be old by now
             self._task = asyncio.create_task(self._run())
 
     def stop(self) -> None:
@@ -89,17 +99,24 @@ class StakeMoves:
             self._task = None
 
     async def _run(self) -> None:
-        while True:
+        delay = RETRY_S
+        while self._keep or time.monotonic() - self._asked < IDLE_S:
             try:
                 await self._collect()
-                self._error = None
+                self._error, delay = None, RETRY_S
+                await asyncio.sleep(REFRESH_S)
+                continue
             except HafAiError as exc:
-                log.warning("stake moves: %s", exc.message)
-                self._error = exc
-            except Exception:
-                log.exception("stake moves")
-                self._error = HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"{APP} returned an unexpected shape")
-            await asyncio.sleep(RETRY_S if self._error else REFRESH_S)
+                error = exc
+            except Exception as exc:
+                error = HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"{APP} returned an unexpected shape")
+                error.__cause__ = exc
+            # Once, not at every try of a long outage.
+            if self._error is None or self._error.message != error.message:
+                log.warning("stake moves: %s", error.message, exc_info=error.__cause__)
+            self._error = error
+            await asyncio.sleep(delay)
+            delay = min(2 * delay, REFRESH_S)
 
     async def _collect(self) -> None:
         sync = await self._up.report(APP, "/sync-status", {})
@@ -109,29 +126,33 @@ class StakeMoves:
         if not self._last:
             self._first, self._last = head + 1, head
         # What is new first, up from the last block read.
-        new = range(self._last + 1, head + 1, SPAN_BLOCKS)
+        new = [(s, min(s + SPAN_BLOCKS - 1, head)) for s in range(self._last + 1, head + 1, SPAN_BLOCKS)]
         for i in range(0, len(new), PARALLEL):
-            starts = new[i:i + PARALLEL]
-            for start, (moves, _) in zip(starts, await self._read(starts, head), strict=True):
+            spans = new[i:i + PARALLEL]
+            for (_, last), (moves, _) in zip(spans, await self._read(spans), strict=True):
                 self._moves += moves
-                self._last = min(start + SPAN_BLOCKS - 1, head)
+                self._last = last
         self._as_of = as_of
         # Then back in time, on the first run or where one was cut off. Days are counted by the clock,
         # as a missed block takes time too; the blocks bound it if there is nothing to read a time from.
+        # Not while the node is behind what was read before: it would answer without the blocks it lacks.
         last_start = max(1, head - (DAYS + 3) * BLOCKS_PER_DAY)
-        while self._first > last_start and (self._since is None or self._since > oldest):
-            earlier = [s for i in range(1, PARALLEL + 1) if (s := self._first - i * SPAN_BLOCKS) >= last_start]
-            if not earlier:
-                break
-            for start, (moves, since) in zip(earlier, await self._read(earlier, head), strict=True):
+        while last_start < self._first <= head + 1 and (self._since is None or self._since > oldest):
+            spans, first = [], self._first
+            while first > last_start and len(spans) < PARALLEL:
+                # From fixed blocks, so that the node's cache can answer after a restart.
+                start = (first - 2) // SPAN_BLOCKS * SPAN_BLOCKS + 1
+                spans.append((start, first - 1))
+                first = start
+            for (start, _), (moves, since) in zip(spans, await self._read(spans), strict=True):
                 self._moves += moves
                 self._first, self._since = start, since or self._since
         self._moves = [m for m in self._moves if m.at >= oldest]
         if self._since:
             self._since = max(self._since, oldest)
 
-    async def _read(self, starts: Iterable[int], head: int) -> list[tuple[list[Move], datetime | None]]:
-        return await asyncio.gather(*(self._span(s, min(s + SPAN_BLOCKS - 1, head)) for s in starts))
+    async def _read(self, spans: Iterable[tuple[int, int]]) -> list[tuple[list[Move], datetime | None]]:
+        return await asyncio.gather(*(self._span(first, last) for first, last in spans))
 
     async def _span(self, first: int, last: int) -> tuple[list[Move], datetime | None]:
         """The large moves in these blocks, and the time of the first operation read there."""
@@ -146,18 +167,33 @@ class StakeMoves:
             if not following:
                 break
             params = {**params, "operation-begin": following}
-        moves = [_move(row) for row in rows]
+        if unknown := {row["op"]["type"] for row in rows} - _KIND_OF.keys():
+            raise ValueError(f"operations not asked for: {unknown}")
+        moves, wrong = [], []
+        for row in rows:
+            try:
+                moves.append(_move(row))
+            except (KeyError, TypeError, ValueError) as exc:
+                wrong.append(exc)
+        if wrong and not moves:  # not one odd row: the shape has changed
+            raise wrong[0]
+        if wrong:
+            log.warning("stake moves: blocks %d-%d: %d operations left out: %r", first, last, len(wrong), wrong[0])
         return (
             [m for m in moves if m.vests >= KEPT_VESTS or m.kind == "power_down"],
             min((m.at for m in moves), default=None),
         )
 
-    def covering(self, since: datetime) -> tuple[list[Move], datetime]:
+    def covering(self, since: datetime, now: datetime) -> tuple[list[Move], datetime]:
         """Every large move from `since` on, and the time they are complete to; starts the collection."""
         if not self._up.settings.hafah_url:
             raise HafAiError(ErrorCode.SOURCE_UNAVAILABLE, f"{APP} is not configured")
+        self._asked = time.monotonic()
         self.start()
-        if self._as_of and self._since and self._since <= since:
+        if self._as_of and now - self._as_of > STALE_AFTER:
+            behind = f"{APP} is behind: its newest block is of {self._as_of.isoformat()}Z"
+            raise self._error or HafAiError(ErrorCode.STALE, behind)
+        if self._as_of and self._since and self._since <= since <= self._as_of:
             return self._moves, self._as_of
         if self._error:
             raise self._error

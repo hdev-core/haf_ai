@@ -27,7 +27,7 @@ Status: Phase 0a (the pilot): fifteen tools.
 | `witnesses(witness=None, limit=10)` | The witness ranking by votes, or one witness: votes in HP, voters, version, price feed, missed blocks, rank and votes against 7 days ago; for one witness also why its votes changed today and over 7 days, by cause |
 | `proposals(status="active", proposal_id=None, creator=None, limit=10)` | Funding proposals, most voted first: HBD asked per day and paid so far, votes in HP, and whether each that has not expired is above the return proposal |
 | `network_stats(report, since=None, until=None, granularity=None)` | `active_accounts`, `votes`, `posts` or `hbd` (with its debt ratio now) over time, per `day`, `week` or `month`; see [Reports](#reports) |
-| `stake_moves(kind, since=None, until=None, limit=10)` | The largest `matured` power-ups, `power_up`s or `power_down`s over all accounts, with the proxy that votes with the stake; the last 30 days |
+| `stake_moves(kind, since=None, until=None, limit=10)` | The largest `matured` power-ups, `power_up`s or `power_down`s over all accounts, with the proxy that votes with the stake and, for `matured`, the witnesses voted for; the last 30 days, today included |
 | `expired_votes(since=None, until=None, proxies_only=False, limit=10)` | Accounts whose governance votes or proxy expired (a year without governance activity), largest stake first; at most 40 days |
 | `node_status()` | hivemind's head block, how far HiveSense, haf_block_explorer and haf_stats are behind it, and their versions |
 
@@ -71,9 +71,12 @@ What would mislead is left out or explained in the result's `note`:
   haf_block_explorer's block search, reads their operations from HAfAH and the stakes from hived.
 - `stake_moves` answers from memory ([stakes.py](src/haf_ai/stakes.py)): HAfAH serves 2,000 blocks a call and
   cannot sort by size. In HTTP mode HAF AI reads the last 31 days when it starts, newest first, two calls at a
-  time (about 450 calls: the last 7 days took 43 s from outside the node), then the new blocks every 5 minutes.
-  In stdio mode it starts with the first question. Until the days asked for are read, the answer is `busy`. Moves
-  under 1,000,000 VESTS (about 600 HP) are not kept.
+  time (about 450 calls; from outside the node the last 7 days took 25 to 43 s and the whole month under 3 minutes), then the new blocks every 5 minutes.
+  In stdio mode it starts with the first question and ends half an hour after the last. Until the days asked for
+  are read, the answer is `busy`; when HAfAH is over an hour behind, it is `stale`. Moves under 1,000,000 VESTS
+  (about 600 HP) are not kept. Every start of the server reads the month again: `HAF_AI_HAFAH_URL=off` is the only
+  way to avoid that, and it takes `expired_votes` away too. A power-down that was stopped or replaced is listed but
+  not in `total_hp`. The proxies and witnesses are those of today, not of the day of the move.
 
 **Search ranking.** HiveSense returns the closest texts in order, with no score, and its archive
 is mostly 2016-2019 posts. `search_posts` and `similar_posts` re-rank what it returns
