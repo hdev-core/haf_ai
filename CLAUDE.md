@@ -25,7 +25,7 @@ The plan, with phases, tools, budgets and the safety model, is kept outside this
 ```
 src/haf_ai/
   __main__.py   entry point: stdio, or --http (Streamable HTTP at /mcp)
-  server.py     the MCP server and its fourteen tools
+  server.py     the MCP server and its fifteen tools
   upstream.py   hivemind / HiveSense / status calls; every failure mapped to a typed error
   controls.py   search load controls: TTL cache, circuit breaker, in-flight budget, SearchRunner
   web.py        HTTP mode: /health, /version, body cap, per-client rate limit, Host/Origin allow-lists
@@ -33,6 +33,7 @@ src/haf_ai/
   snippets.py   post objects -> small untrusted snippets (no active_votes, no invisible chars)
   profiles.py   account and community objects -> small untrusted results
   reports.py    haf_block_explorer / haf_stats reports -> plain units, partial periods marked
+  stakes.py     large stake moves of the last month, collected in the background from HAfAH
   threads.py    get_discussion map -> bounded, ordered thread
   urls.py       front-end links -> (author, permlink)
   errors.py     ErrorCode and the tool-result error shape

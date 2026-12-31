@@ -86,6 +86,7 @@ TOOLS = frozenset(
         "resolve_url",
         "search_posts",
         "similar_posts",
+        "stake_moves",
         "witnesses",
     }
 )

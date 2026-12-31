@@ -239,6 +239,11 @@ async def test_hbd_states_are_oldest_first_and_warn_about_the_ratio(make_server,
         ("network_stats", {"report": "price"}),
         ("expired_votes", {"limit": 0}),
         ("expired_votes", {"since": "2026-11-01"}),
+        ("stake_moves", {"kind": "delegated"}),
+        ("stake_moves", {"kind": "matured", "limit": 21}),
+        ("stake_moves", {"kind": "matured", "since": "2026-11-28"}),
+        ("stake_moves", {"kind": "matured", "since": "2016-11-28"}),
+        ("stake_moves", {"kind": "matured", "until": "2026-11-27"}),
         ("network_stats", {"report": "votes", "granularity": "year"}),
         ("network_stats", {"report": "votes", "since": "soon"}),
         ("network_stats", {"report": "votes", "since": "2027-02-01"}),
@@ -280,6 +285,7 @@ async def test_reports_switched_off(make_server, node) -> None:
         ("hived_url", "hived", "witnesses", {}),
         ("haf_stats_url", "haf-stats-api", "network_stats", {"report": "posts"}),
         ("hafah_url", "hafah-api", "expired_votes", {}),
+        ("hafah_url", "hafah-api", "stake_moves", {"kind": "matured"}),
     ):
         out = await ask(make_server(**{off: ""}), tool, **arguments)
         assert out["error"] == {"code": "source_unavailable", "message": f"{name} is not configured"}

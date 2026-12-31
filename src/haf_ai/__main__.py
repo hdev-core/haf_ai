@@ -36,7 +36,7 @@ def main() -> None:
     if logging.getLogger().level > logging.DEBUG:
         logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("uvicorn.access").addFilter(_NoResolverClicks())
-    server = build_server(settings)
+    server = build_server(settings, collect=args.http)
     if args.http:
         import uvicorn
 

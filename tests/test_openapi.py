@@ -37,6 +37,7 @@ TOOLS = {
     "node_status",
     "witnesses",
     "expired_votes",
+    "stake_moves",
     "proposals",
     "network_stats",
 }

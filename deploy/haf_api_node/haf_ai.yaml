@@ -1,6 +1,6 @@
 # HAF AI: a read-only MCP server (https://modelcontextprotocol.io) that gives AI assistants
 # citable access to Hive content through this node's own APIs: hivemind (bridge.*) and
-# HiveSense, plus haf_block_explorer and haf_stats for its reports. It holds no Hive keys, signs no
+# HiveSense, plus haf_block_explorer, haf_stats and HAfAH for its reports. It holds no Hive keys, signs no
 # transactions and calls no LLM: one container, like drone, whose only state is the citation
 # resolver's link-signing key and daily click counts (a small SQLite file), plus, only with
 # HAF_AI_METRICS=on, usage counts (usage.sqlite3) and their pseudonym key (usage.key), on the
@@ -48,7 +48,9 @@ services:
       # and HBD's debt ratio.
       HAF_AI_HAFBE_URL: ${HAF_AI_HAFBE_URL:-http://haproxy:7005}
       HAF_AI_HIVED_URL: ${HAF_AI_HIVED_URL:-http://haproxy:7008}
-      # HAfAH: which accounts' votes and proxies expired (expired_votes).
+      # HAfAH: which accounts' votes and proxies expired (expired_votes), and stake_moves. For the latter
+      # HAF AI reads a month of blocks in the background at every start (about 450 calls, two at a time), then
+      # the new ones every 5 minutes. `off`: neither tool, and none of these calls.
       HAF_AI_HAFAH_URL: ${HAF_AI_HAFAH_URL:-http://haproxy:7003}
       # haf_stats is its own profile: with it on, set http://haproxy:7016 for network_stats and node_status.
       HAF_AI_HAF_STATS_URL: ${HAF_AI_HAF_STATS_URL:-off}
